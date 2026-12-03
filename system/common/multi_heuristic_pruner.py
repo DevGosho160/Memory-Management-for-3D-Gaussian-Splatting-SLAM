@@ -76,11 +76,14 @@ def compute_visibility_score(
 def compute_voxel_grid_score(
     xyz: torch.Tensor,
     voxel_size: float = 0.05,
+    representative_opacities: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Voxel grid spatial distribution score:
     Gaussians in sparse or representative voxel locations get higher score (1.0).
     Gaussians clustered densely in redundant voxels receive lower scores (~ 1 / sqrt(N_voxel)).
+    If representative_opacities is provided, the single highest-opacity Gaussian per voxel
+    is preserved as that voxel's spatial representative with score 1.0 to prevent surface holes.
     Returns Tensor[N] in [0.0, 1.0].
     """
     if xyz.numel() == 0:
@@ -108,8 +111,22 @@ def compute_voxel_grid_score(
 
     # Inverted density: isolated points get 1.0, dense voxel points get 1 / sqrt(count)
     point_counts = counts[inverse_indices].float()
-    del counts, inverse_indices
     score = torch.rsqrt(point_counts)
+
+    # Protect highest-opacity representative in each occupied voxel so dense clusters never leave holes
+    if representative_opacities is not None and representative_opacities.numel() == xyz.shape[0]:
+        op_flat = representative_opacities.detach().reshape(-1).float()
+        # Deterministic micro tie-breaker guarantees strictly one representative per voxel
+        n = op_flat.numel()
+        tie_breaker = torch.arange(n, dtype=torch.float32, device=xyz.device) * (1e-6 / max(n, 1))
+        key = op_flat + tie_breaker
+        max_per_voxel = torch.full((counts.shape[0],), -1e9, dtype=torch.float32, device=xyz.device)
+        max_per_voxel.scatter_reduce_(0, inverse_indices, key, reduce="amax", include_self=True)
+        rep_mask = key >= (max_per_voxel[inverse_indices] - 1e-12)
+        score = torch.where(rep_mask, torch.ones_like(score), score)
+        del op_flat, tie_breaker, key, max_per_voxel, rep_mask
+
+    del counts, inverse_indices
     return torch.clamp(score, 0.0, 1.0)
 
 
@@ -217,8 +234,8 @@ def compute_gaussian_size_score(
     Gaussian size (in bits) heuristic score:
     Measures the memory footprint / representation bit size of each Gaussian.
     Returns Tensor[N] normalized in [0.0, 1.0]:
-      - Smaller (by # bits) Gaussians get higher scores (~ 1.0).
-      - Larger (by # bits) Gaussians get lower scores (~ 0.0).
+      - Larger (by # bits) Gaussians get higher scores (~ 1.0).
+      - Smaller (by # bits) Gaussians get lower scores (~ 0.0).
 
     Bit size accounts for:
       - Fixed geometry & opacity parameters: 11 floats x 32 bits = 352 bits.
@@ -242,9 +259,9 @@ def compute_gaussian_size_score(
         b_min = bits.min()
         b_max = bits.max()
         if (b_max - b_min) > 1e-4:
-            score = 1.0 - (bits - b_min) / (b_max - b_min)
+            score = (bits - b_min) / (b_max - b_min)
         else:
-            score = 1.0 - torch.clamp(bits / 2000.0, 0.0, 1.0)
+            score = torch.clamp(bits / 2000.0, 0.0, 1.0)
         return torch.clamp(score, 0.0, 1.0)
 
     # 1. MonoGS GaussianModel
@@ -315,13 +332,13 @@ def compute_gaussian_size_score(
     else:
         return torch.ones(0, dtype=torch.float32, device=device or torch.device("cpu"))
 
-    # Invert: smaller bits -> higher score, larger bits -> lower score
+    # Normalize to [0, 1]: larger bit sizes receive higher scores
     b_min = total_bits.min()
     b_max = total_bits.max()
     if (b_max - b_min) > 1e-4:
-        score = 1.0 - (total_bits - b_min) / (b_max - b_min)
+        score = (total_bits - b_min) / (b_max - b_min)
     else:
-        score = 1.0 - torch.clamp(total_bits / 2000.0, 0.0, 1.0)
+        score = torch.clamp(total_bits / 2000.0, 0.0, 1.0)
 
     return torch.clamp(score, 0.0, 1.0)
 
@@ -383,6 +400,7 @@ class MultiHeuristicPruner:
         tracking_window_frames: int = 20,
         seed: int = 42,
         weight_nn: Optional[HeuristicWeightNN] = None,
+        mlp_model: Optional[nn.Module] = None,
     ):
         """
         Args:
@@ -391,6 +409,7 @@ class MultiHeuristicPruner:
             tracking_window_frames: Number of recent frames for tracking history.
             seed: Seed for deterministic random pruning.
             weight_nn: Optional Neural Network model for dynamic weight prediction.
+            mlp_model: Optional DistilledPruningMLP predicting direct per-Gaussian importance scores.
         """
         # Equal default weights summing to ~1.0
         default_weights = {name: round(1.0 / len(self.HEURISTIC_NAMES), 4) for name in self.HEURISTIC_NAMES}
@@ -412,9 +431,25 @@ class MultiHeuristicPruner:
         self.tracking_window_frames = int(tracking_window_frames)
         self.seed = int(seed)
         self.weight_nn = weight_nn
+        self.mlp_model = mlp_model
 
-        # Tracking history buffer: maps gaussian ID -> list/deque of recent frame hits
+        # Tracking history buffer: stores (frame_idx, sorted unique gaussian IDs ndarray)
         self.tracking_history_buffer: Dict[int, List[int]] = {}
+        self._window_hits: List[Tuple[int, np.ndarray]] = []
+        # Lifetime observation counter indexed by non-negative integer gaussian_id
+        self._lifetime_counts: np.ndarray = np.zeros(4096, dtype=np.int32)
+        self._recorded_frames: set = set()
+
+    def set_mlp_model(self, mlp_model: Optional[nn.Module]):
+        """Attaches or clears the distilled 2-layer MLP scoring model."""
+        self.mlp_model = mlp_model
+
+    def reset_history(self):
+        """Resets sliding-window and lifetime tracking observations on SLAM reset."""
+        self.tracking_history_buffer.clear()
+        self._window_hits.clear()
+        self._lifetime_counts.fill(0)
+        self._recorded_frames.clear()
 
     def update_weights(self, new_weights: Dict[str, float]):
         """Update heuristic weights dynamically."""
@@ -423,21 +458,56 @@ class MultiHeuristicPruner:
             self.weights = {k: v / total for k, v in new_weights.items()}
 
     def record_tracking_hit(self, gaussian_ids: Union[torch.Tensor, np.ndarray, List[int]], current_frame: int):
-        """Records tracking visibility hits for the current frame."""
+        """Records tracking visibility hits for the current frame in O(M log M) without Python ID loops."""
         if isinstance(gaussian_ids, torch.Tensor):
-            ids = gaussian_ids.detach().cpu().numpy().tolist()
+            arr = gaussian_ids.detach().cpu().numpy().astype(np.int64, copy=False)
         elif isinstance(gaussian_ids, np.ndarray):
-            ids = gaussian_ids.tolist()
+            arr = gaussian_ids.astype(np.int64, copy=False)
         else:
-            ids = list(gaussian_ids)
+            arr = np.asarray(list(gaussian_ids), dtype=np.int64)
 
-        for gid in ids:
-            buf = self.tracking_history_buffer.setdefault(gid, [])
-            buf.append(current_frame)
-            # Retain only frames within window
-            cutoff = current_frame - self.tracking_window_frames
-            while buf and buf[0] < cutoff:
-                buf.pop(0)
+        if arr.size > 0:
+            unique_ids = np.unique(arr.ravel())
+        else:
+            unique_ids = np.empty(0, dtype=np.int64)
+
+        f_idx = int(current_frame)
+        cutoff = f_idx - self.tracking_window_frames
+        self._window_hits = [(f, u) for (f, u) in self._window_hits if f >= cutoff and f != f_idx]
+        self._window_hits.append((f_idx, unique_ids))
+
+        # Accumulate lifetime observations once per frame so converged background points are preserved
+        if unique_ids.size > 0 and f_idx not in self._recorded_frames:
+            pos_ids = unique_ids[unique_ids >= 0]
+            if pos_ids.size > 0:
+                max_id = int(pos_ids.max())
+                if max_id >= len(self._lifetime_counts):
+                    new_cap = max(max_id + 1, len(self._lifetime_counts) * 2)
+                    grown = np.zeros(new_cap, dtype=np.int32)
+                    grown[:len(self._lifetime_counts)] = self._lifetime_counts
+                    self._lifetime_counts = grown
+                self._lifetime_counts[pos_ids] += 1
+            self._recorded_frames.add(f_idx)
+
+    def get_lifetime_obs_vector(
+        self,
+        current_ids: Union[torch.Tensor, np.ndarray, List[int]],
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Returns accumulated lifetime observations per active Gaussian ID."""
+        if isinstance(current_ids, torch.Tensor):
+            ids = current_ids.detach().cpu().numpy().astype(np.int64, copy=False).ravel()
+        elif isinstance(current_ids, list):
+            ids = np.asarray(current_ids, dtype=np.int64).ravel()
+        else:
+            ids = np.asarray(current_ids, dtype=np.int64).ravel()
+
+        out = np.zeros(len(ids), dtype=np.float32)
+        if len(ids) > 0:
+            valid = (ids >= 0) & (ids < len(self._lifetime_counts))
+            if np.any(valid):
+                out[valid] = self._lifetime_counts[ids[valid]].astype(np.float32)
+        return torch.from_numpy(out).to(device)
 
     def get_tracking_hits_vector(
         self,
@@ -447,19 +517,25 @@ class MultiHeuristicPruner:
     ) -> torch.Tensor:
         """Returns tensor of hit counts in the last n frames for each active Gaussian."""
         if isinstance(current_ids, torch.Tensor):
-            ids = current_ids.detach().cpu().numpy()
+            ids = current_ids.detach().cpu().numpy().astype(np.int64, copy=False).ravel()
         elif isinstance(current_ids, list):
-            ids = np.array(current_ids)
+            ids = np.asarray(current_ids, dtype=np.int64).ravel()
         else:
-            ids = current_ids
+            ids = np.asarray(current_ids, dtype=np.int64).ravel()
 
-        cutoff = current_frame - self.tracking_window_frames
+        cutoff = int(current_frame) - self.tracking_window_frames
         hits = np.zeros(len(ids), dtype=np.float32)
-        for i, gid in enumerate(ids):
-            buf = self.tracking_history_buffer.get(int(gid), [])
-            # Count entries >= cutoff
-            count = sum(1 for f in buf if f >= cutoff)
-            hits[i] = float(count)
+
+        if len(ids) > 0 and self._window_hits:
+            for f_idx, hit_ids in self._window_hits:
+                if f_idx >= cutoff and hit_ids.size > 0:
+                    hits += np.isin(ids, hit_ids, assume_unique=False)
+
+        if self.tracking_history_buffer:
+            for i, gid in enumerate(ids):
+                buf = self.tracking_history_buffer.get(int(gid))
+                if buf:
+                    hits[i] += float(sum(1 for f in buf if f >= cutoff))
 
         return torch.from_numpy(hits).to(device)
 
@@ -470,7 +546,7 @@ class MultiHeuristicPruner:
         scene_radius: float = 5.0,
     ) -> Dict[str, torch.Tensor]:
         """
-        Computes normalized score tensors [0, 1] for all 6 heuristics.
+        Computes normalized score tensors [0, 1] for all 7 heuristics.
         Supports both MonoGS GaussianModel and SGS-SLAM dictionary format.
         """
         scores = {}
@@ -489,20 +565,30 @@ class MultiHeuristicPruner:
             scales = model_or_data.get_scaling
             n_obs = getattr(model_or_data, "n_obs", torch.zeros(N, device=device))
 
+            # Per-Gaussian unique IDs when available (fallback to origin keyframe ID or range)
+            meta = getattr(model_or_data, "metadata", None)
+            if meta is not None and hasattr(meta, "gaussian_id") and meta.gaussian_id.numel() == N:
+                ids = meta.gaussian_id
+            else:
+                ids = getattr(model_or_data, "unique_kfIDs", torch.arange(N, device=device))
+
             # Opacity
             scores["opacity"] = compute_opacity_score(opacities, is_logits=False)
 
-            # Visibility
-            scores["visibility"] = compute_visibility_score(n_obs, device=device)
+            # Visibility: blend current-window n_obs with lifetime observations so out-of-window anchors persist
+            win_obs = n_obs.to(device=device, dtype=torch.float32) if isinstance(n_obs, torch.Tensor) else torch.as_tensor(n_obs, device=device, dtype=torch.float32)
+            lifetime_obs = self.get_lifetime_obs_vector(ids, device)
+            effective_obs = torch.maximum(win_obs, lifetime_obs)
+            scores["visibility"] = compute_visibility_score(effective_obs, device=device)
 
-            # Voxel Grid
-            scores["voxel_grid"] = compute_voxel_grid_score(xyz, voxel_size=self.voxel_size)
+            # Voxel Grid (preserve highest-opacity representative per 5cm voxel)
+            scores["voxel_grid"] = compute_voxel_grid_score(
+                xyz, voxel_size=self.voxel_size, representative_opacities=scores["opacity"]
+            )
 
             # Volume-based
             scores["volume_based"] = compute_volume_score(scales, scene_radius=scene_radius, is_log_scale=False)
 
-            # Tracking History
-            ids = getattr(model_or_data, "unique_kfIDs", torch.arange(N, device=device))
             hits = self.get_tracking_hits_vector(ids, current_frame, device)
             scores["tracking_history"] = compute_tracking_history_score(hits, self.tracking_window_frames, device)
 
@@ -527,13 +613,17 @@ class MultiHeuristicPruner:
             logit_opacities = model_or_data.get("logit_opacities", torch.zeros((N, 1), device=device))
             log_scales = model_or_data.get("log_scales", torch.zeros((N, 3), device=device))
             vis = model_or_data.get("visibility", torch.ones(N, device=device))
+            ids = model_or_data.get("ids", torch.arange(N, device=device))
 
             scores["opacity"] = compute_opacity_score(logit_opacities, is_logits=True)
-            scores["visibility"] = compute_visibility_score(vis, device=device)
-            scores["voxel_grid"] = compute_voxel_grid_score(xyz, voxel_size=self.voxel_size)
+            win_vis = vis.to(device=device, dtype=torch.float32) if isinstance(vis, torch.Tensor) else torch.as_tensor(vis, device=device, dtype=torch.float32)
+            lifetime_vis = self.get_lifetime_obs_vector(ids, device)
+            scores["visibility"] = compute_visibility_score(torch.maximum(win_vis, lifetime_vis), device=device)
+            scores["voxel_grid"] = compute_voxel_grid_score(
+                xyz, voxel_size=self.voxel_size, representative_opacities=scores["opacity"]
+            )
             scores["volume_based"] = compute_volume_score(log_scales, scene_radius=scene_radius, is_log_scale=True)
 
-            ids = model_or_data.get("ids", torch.arange(N, device=device))
             hits = self.get_tracking_hits_vector(ids, current_frame, device)
             scores["tracking_history"] = compute_tracking_history_score(hits, self.tracking_window_frames, device)
             scores["det_random"] = compute_det_random_score(ids, seed=self.seed, device=device)
@@ -551,10 +641,11 @@ class MultiHeuristicPruner:
         self,
         scores_dict: Dict[str, torch.Tensor],
         state_vector: Optional[torch.Tensor] = None,
+        context_features: Optional[Dict[str, float]] = None,
     ) -> torch.Tensor:
         """
-        Computes weighted sum of heuristic scores.
-        If weight_nn is present and state_vector provided, uses NN-predicted weights.
+        Computes composite importance scores per Gaussian (higher = keep, lower = prune first).
+        Uses the distilled 2-layer MLP when attached; otherwise computes weighted linear sum.
         """
         first_tensor = next(iter(scores_dict.values()))
         N = first_tensor.shape[0]
@@ -562,6 +653,9 @@ class MultiHeuristicPruner:
 
         if N == 0:
             return torch.zeros(0, dtype=torch.float32, device=device)
+
+        if self.mlp_model is not None and hasattr(self.mlp_model, "predict_scores"):
+            return self.mlp_model.predict_scores(scores_dict, context_features=context_features)
 
         # Dynamic weights from NN if available
         if self.weight_nn is not None and state_vector is not None:

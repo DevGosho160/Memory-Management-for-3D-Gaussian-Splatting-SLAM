@@ -43,9 +43,11 @@ class MetricsTracker:
         self.ssim_values = []
         self.lpips_values = []
 
-        # Pruning telemetry
+        # Pruning & final map size telemetry
         self.pruned_gaussians_count = 0
         self.pruned_gaussians_bytes = 0
+        self.final_map_bytes = 0
+        self.final_map_bits = 0
 
         # Poses
         self.estimated_poses = []
@@ -66,6 +68,7 @@ class MetricsTracker:
         frame_duration_s: float = 0.0,
         estimated_pose: Optional[np.ndarray] = None,
         gt_pose: Optional[np.ndarray] = None,
+        final_map_bytes: Optional[int] = None,
     ):
         """Records telemetry for an online SLAM frame."""
         now = time.time()
@@ -75,6 +78,9 @@ class MetricsTracker:
         self.vram_reserved_mb.append(vram_reserved_bytes / (1024 ** 2))
         self.ram_rss_mb.append(ram_rss_bytes / (1024 ** 2))
         self.gaussian_counts.append(gaussian_count)
+        if final_map_bytes is not None:
+            self.final_map_bytes = int(final_map_bytes)
+            self.final_map_bits = int(final_map_bytes) * 8
         self.frame_durations_s.append(frame_duration_s)
         fps = (1.0 / frame_duration_s) if frame_duration_s > 0 else 0.0
         self.fps_per_frame.append(fps)
@@ -170,6 +176,9 @@ class MetricsTracker:
             "mean_ssim": mean_ssim,
             "mean_lpips": mean_lpips,
             "final_gaussian_count": self.gaussian_counts[-1] if self.gaussian_counts else 0,
+            "final_map_bytes": self.final_map_bytes,
+            "final_map_bits": self.final_map_bits,
+            "final_map_size_mb": round(self.final_map_bytes / (1024 ** 2), 4),
             "max_gaussian_count": max(self.gaussian_counts) if self.gaussian_counts else 0,
             "pruned_gaussians_count": self.pruned_gaussians_count,
             "pruned_gaussians_bytes": self.pruned_gaussians_bytes,

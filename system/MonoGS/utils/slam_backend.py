@@ -47,11 +47,18 @@ class BackEnd(mp.Process):
         self.current_window = []
         self.initialized = not self.monocular
         self.keyframe_optimizers = None
+        self._snapshot_kf_counter = 0
+        self._logged_snapshot_frames = set()
         self.telemetry = None
         self.frame_idx = None
         self.retention = None
         self.policy_times_ms = []
         self.retention_diagnostic_file = None
+        self.surrogate_snapshot_enabled = False
+        self.surrogate_snapshot_cfg = {}
+        self.snapshot_pruner = None
+        self._snapshot_kf_counter = 0
+        self._logged_snapshot_frames = set()
 
     def record_telemetry(self, event, **kwargs):
         if self.telemetry is not None:
@@ -103,8 +110,9 @@ class BackEnd(mp.Process):
         )
 
         mm_cfg = self.config.get("MemoryManagement", {})
+        mm_mode = str(mm_cfg.get("mode", "")).lower()
         self.use_custom_mm = (
-            mm_cfg.get("mode") == "custom"
+            mm_mode in ("custom", "mlp")
             or self.config.get("use_custom_memory_controller", False)
         )
         vram_limit_gb = (
@@ -112,30 +120,59 @@ class BackEnd(mp.Process):
             or self.retention_config.get("memory_limit_gb")
             or self.config.get("vram_limit_gb")
         )
-        if self.use_custom_mm and not self.disable_memory_management and vram_limit_gb is not None:
+        map_limit_mb = mm_cfg.get("map_limit_mb") or self.config.get("map_limit_mb")
+        if self.use_custom_mm and not self.disable_memory_management and (vram_limit_gb is not None or map_limit_mb is not None):
             repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
             if repo_root not in sys.path:
                 sys.path.insert(0, repo_root)
-            from system.common import BitwiseMemoryController, MultiHeuristicPruner
-            default_headroom = 0.25 if float(vram_limit_gb) <= 1.5 else 0.15
+            from system.common import BitwiseMemoryController, MultiHeuristicPruner, load_distilled_mlp
+            default_headroom = 0.08
             self.bitwise_controller = BitwiseMemoryController(
-                vram_limit_gb=float(vram_limit_gb),
+                vram_limit_gb=float(vram_limit_gb) if vram_limit_gb is not None else None,
+                map_limit_mb=float(map_limit_mb) if map_limit_mb is not None else None,
+                budget_mode=mm_cfg.get("budget_mode", "auto"),
                 headroom_fraction=mm_cfg.get("headroom_fraction", default_headroom),
+                min_map_survivors=mm_cfg.get("min_map_survivors", 2000),
             )
             weights = mm_cfg.get("heuristic_weights", {
-                "opacity": 0.14, "visibility": 0.14, "voxel_grid": 0.14,
-                "volume_based": 0.14, "tracking_history": 0.14, "det_random": 0.14,
-                "gaussian_size": 0.16,
+                "opacity": 0.146798, "visibility": 0.104118, "voxel_grid": 0.104419,
+                "volume_based": 0.209321, "tracking_history": 0.435344, "det_random": 0.0,
+                "gaussian_size": 0.0,
             })
+            mlp_model = None
+            if mm_mode == "mlp":
+                mlp_path = mm_cfg.get("mlp_model_path") or os.path.join(repo_root, "models", "distilled_pruner_mlp.pt")
+                mlp_model, _ = load_distilled_mlp(mlp_path, device=self.device)
+                print(f"[BackEnd] Loaded distilled 2-layer MLP pruner: {mlp_path}", flush=True)
             self.multi_heuristic_pruner = MultiHeuristicPruner(
                 weights=weights,
                 voxel_size=mm_cfg.get("voxel_size", 0.05),
                 tracking_window_frames=mm_cfg.get("tracking_window_frames", 20),
                 seed=self.config.get("Experiment", {}).get("seed", 42),
+                mlp_model=mlp_model,
             )
         else:
             self.bitwise_controller = None
             self.multi_heuristic_pruner = None
+
+        self.surrogate_snapshot_cfg = self.config.get("SurrogateSnapshot", {})
+        self.surrogate_snapshot_enabled = bool(self.surrogate_snapshot_cfg.get("enabled", False))
+        if self.surrogate_snapshot_enabled:
+            if self.multi_heuristic_pruner is not None:
+                self.snapshot_pruner = self.multi_heuristic_pruner
+            else:
+                repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+                if repo_root not in sys.path:
+                    sys.path.insert(0, repo_root)
+                from system.common import MultiHeuristicPruner
+                self.snapshot_pruner = MultiHeuristicPruner(
+                    weights=mm_cfg.get("heuristic_weights"),
+                    voxel_size=mm_cfg.get("voxel_size", 0.05),
+                    tracking_window_frames=mm_cfg.get("tracking_window_frames", 20),
+                    seed=self.config.get("Experiment", {}).get("seed", 42),
+                )
+        else:
+            self.snapshot_pruner = None
 
     def _retention_inputs(self):
         model = self.gaussians
@@ -319,6 +356,26 @@ class BackEnd(mp.Process):
         return ([value for value, cost in accepted if cost == 1],
                 [value for value, cost in accepted if cost == 2])
 
+    def _build_pruner_context(self, frame_idx: int, status=None) -> dict:
+        """Builds normalized memory fullness and trajectory context features for neural pruners."""
+        import math
+        n = int(self.gaussians.get_xyz.shape[0]) if (self.gaussians is not None and self.gaussians.get_xyz is not None) else 0
+        mem_fullness = 0.5
+        if status is not None:
+            if getattr(status, "budget_mode", "vram") == "map" and getattr(status, "map_max_limit_bytes", 0) > 0:
+                mem_fullness = float(status.predicted_map_bytes) / float(status.map_max_limit_bytes)
+            elif getattr(status, "vram_max_limit_bytes", 0) > 0:
+                used = max(float(status.current_vram_bytes), float(status.predicted_map_bytes))
+                mem_fullness = used / float(status.vram_max_limit_bytes)
+        mem_fullness = min(1.5, max(0.0, float(mem_fullness)))
+        map_size_norm = min(1.5, max(0.0, math.log1p(max(0, n)) / math.log1p(250_000.0)))
+        traj_progress = min(1.5, max(0.0, math.log1p(max(0, int(frame_idx))) / math.log1p(3000.0)))
+        return {
+            "memory_fullness": mem_fullness,
+            "map_size_norm": map_size_norm,
+            "trajectory_progress": traj_progress,
+        }
+
     def add_next_kf(self, frame_idx, viewpoint, init=False, scale=2.0, depth_map=None):
         if not self.disable_memory_management and self.bitwise_controller is not None and not init:
             incoming_count = 3000
@@ -334,15 +391,32 @@ class BackEnd(mp.Process):
                 current_gaussian_count=self.gaussians.get_xyz.shape[0]
             )
             if status.should_prune and status.required_prune_count > 0:
-                print(f"[BitwiseController] Frame {frame_idx}: VRAM ({status.current_vram_bytes / 1024**2:.1f} MB + "
-                      f"incoming {status.incoming_bytes / 1024**2:.1f} MB) > limit {status.vram_max_limit_bytes / 1024**2:.1f} MB. "
-                      f"Pruning {status.required_prune_count} points via multi-heuristic scoring...", flush=True)
+                print(
+                    f"[BitwiseController] Frame {frame_idx}: map ({status.map_gaussian_bytes / 1024**2:.2f} MB) + "
+                    f"incoming ({status.incoming_bytes / 1024**2:.2f} MB) = "
+                    f"{status.predicted_map_bytes / 1024**2:.2f} MB (VRAM {status.current_vram_bytes / 1024**2:.1f} MB). "
+                    f"Pruning {status.required_prune_count} weak Gaussians until within limit...",
+                    flush=True,
+                )
                 scores = self.multi_heuristic_pruner.compute_all_scores(
                     self.gaussians, current_frame=frame_idx, scene_radius=self.cameras_extent
                 )
-                composite = self.multi_heuristic_pruner.compute_composite_score(scores)
+                if self.surrogate_snapshot_enabled:
+                    self.log_surrogate_snapshot(
+                        frame_idx, reason="threshold_pre_prune", precomputed_scores=scores
+                    )
+                ctx = self._build_pruner_context(frame_idx, status)
+                composite = self.multi_heuristic_pruner.compute_composite_score(scores, context_features=ctx)
+                min_keep = (
+                    self.bitwise_controller.min_map_survivors
+                    if (
+                        self.bitwise_controller.budget_mode != "map"
+                        and self.gaussians.get_xyz.shape[0] > self.bitwise_controller.min_map_survivors
+                    )
+                    else 100
+                )
                 prune_mask = self.multi_heuristic_pruner.select_gaussians_to_prune(
-                    composite, status.required_prune_count, min_survivors=100
+                    composite, status.required_prune_count, min_survivors=min_keep
                 )
                 if prune_mask.any():
                     self.gaussians.prune_points(prune_mask)
@@ -375,11 +449,17 @@ class BackEnd(mp.Process):
         self.current_window = []
         self.initialized = not self.monocular
         self.keyframe_optimizers = None
+        self._snapshot_kf_counter = 0
+        self._logged_snapshot_frames = set()
 
         # remove all gaussians
         self.gaussians.prune_points(self.gaussians.unique_kfIDs >= 0)
         self.gaussians.cumulative_pruned_count = 0
         self.gaussians.cumulative_pruned_bytes = 0
+        if self.multi_heuristic_pruner is not None:
+            self.multi_heuristic_pruner.reset_history()
+        if self.snapshot_pruner is not None and self.snapshot_pruner is not self.multi_heuristic_pruner:
+            self.snapshot_pruner.reset_history()
         if self.retention is not None:
             self.gaussians.row_limit = self.retention.maximum
             self.gaussians.densify_admission_callback = self._densify_admission
@@ -389,6 +469,121 @@ class BackEnd(mp.Process):
                 self.backend_queue.get_nowait()
             except Exception:
                 break
+
+    def _sync_visibility_and_tracking_history(self, frame_idx: int):
+        """Updates Gaussian observation counts (n_obs) and recent tracking history without altering map state."""
+        if self.gaussians is None or self.gaussians.get_xyz is None:
+            return
+        n = int(self.gaussians.get_xyz.shape[0])
+        if n == 0:
+            return
+
+        if self.occ_aware_visibility:
+            if not hasattr(self.gaussians, "n_obs") or self.gaussians.n_obs.numel() != n:
+                self.gaussians.n_obs = torch.zeros(n, dtype=torch.int32)
+            else:
+                self.gaussians.n_obs.fill_(0)
+            for _, vis in self.occ_aware_visibility.items():
+                if vis.numel() == n:
+                    self.gaussians.n_obs += vis.detach().cpu().to(torch.int32)
+
+        pruner = self.multi_heuristic_pruner or self.snapshot_pruner
+        if pruner is not None and frame_idx is not None:
+            vis = self.occ_aware_visibility.get(frame_idx)
+            if vis is None and self.current_window:
+                vis = self.occ_aware_visibility.get(self.current_window[0])
+            if vis is not None and vis.numel() == n:
+                meta = getattr(self.gaussians, "metadata", None)
+                if meta is not None and hasattr(meta, "gaussian_id") and meta.gaussian_id.numel() == n:
+                    ids_all = meta.gaussian_id
+                else:
+                    ids_all = torch.arange(n, dtype=torch.int64)
+                vis_mask = (vis.detach().cpu() > 0)
+                if vis_mask.any():
+                    pruner.record_tracking_hit(ids_all[vis_mask], int(frame_idx))
+
+    def log_surrogate_snapshot(self, frame_idx: int, reason: str = "checkpoint", precomputed_scores=None):
+        """Dumps heuristic matrix X in R^{N x 7} and first-order Taylor opacity sensitivity y_i."""
+        if not self.surrogate_snapshot_enabled or self.gaussians is None or self.gaussians.get_xyz is None:
+            return
+        if frame_idx in self._logged_snapshot_frames:
+            return
+        n = int(self.gaussians.get_xyz.shape[0])
+        if n == 0 or len(self.current_window) == 0:
+            return
+
+        out_dir = self.surrogate_snapshot_cfg.get("output_dir") or self.config.get("Results", {}).get("save_dir")
+        if not out_dir:
+            return
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from system.common.surrogate_trainer import (
+            compute_taylor_opacity_sensitivity,
+            save_surrogate_snapshot,
+        )
+
+        self._sync_visibility_and_tracking_history(frame_idx)
+        pruner = self.snapshot_pruner or self.multi_heuristic_pruner
+        if pruner is None:
+            return
+
+        t0 = time.perf_counter()
+        if precomputed_scores is not None:
+            scores = precomputed_scores
+        else:
+            scores = pruner.compute_all_scores(
+                self.gaussians, current_frame=int(frame_idx), scene_radius=self.cameras_extent or 5.0
+            )
+
+        window_vps = [self.viewpoints[kf] for kf in self.current_window if kf in self.viewpoints]
+        taylor_y = compute_taylor_opacity_sensitivity(
+            gaussians=self.gaussians,
+            viewpoints=window_vps,
+            render_fn=render,
+            loss_fn=get_loss_mapping,
+            config=self.config,
+            pipeline_params=self.pipeline_params,
+            background=self.background,
+        )
+
+        seg_name = self.surrogate_snapshot_cfg.get("segment_name", "full")
+        ds_name = self.surrogate_snapshot_cfg.get("dataset_name", "tum")
+        snap_name = f"snapshot_{seg_name}_kf{int(frame_idx):05d}.pt"
+        snap_path = os.path.join(out_dir, snap_name)
+        vram_mb = (torch.cuda.memory_allocated() / (1024 ** 2)) if torch.cuda.is_available() else 0.0
+        mm_cfg = self.config.get("MemoryManagement", {})
+        vram_lim_gb = mm_cfg.get("vram_limit_gb") or self.config.get("vram_limit_gb")
+        map_lim_mb = mm_cfg.get("map_limit_mb") or self.config.get("map_limit_mb")
+        mem_fullness = None
+        if vram_lim_gb is not None and float(vram_lim_gb) > 0:
+            mem_fullness = round(min(1.5, float(vram_mb) / (float(vram_lim_gb) * 1024.0)), 6)
+
+        save_surrogate_snapshot(
+            output_path=snap_path,
+            scores_dict=scores,
+            taylor_importance=taylor_y,
+            metadata={
+                "dataset": ds_name,
+                "segment_name": seg_name,
+                "frame_idx": int(frame_idx),
+                "reason": reason,
+                "num_gaussians": n,
+                "window_size": len(window_vps),
+                "vram_allocated_mb": round(float(vram_mb), 2),
+                "vram_limit_gb": float(vram_lim_gb) if vram_lim_gb is not None else None,
+                "map_limit_mb": float(map_lim_mb) if map_lim_mb is not None else None,
+                "memory_fullness": mem_fullness,
+                "snapshot_overhead_s": round(time.perf_counter() - t0, 4),
+            },
+        )
+        self._logged_snapshot_frames.add(frame_idx)
+        if precomputed_scores is None:
+            del scores
+        del taylor_y
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def save_pruning_summary(self):
         """Persists the cumulative count and memory size of pruned Gaussians to disk."""
@@ -400,6 +595,9 @@ class BackEnd(mp.Process):
                 p_bytes = getattr(self.gaussians, "cumulative_pruned_bytes", 0)
                 p_mb = round(p_bytes / (1024 ** 2), 4)
                 final_count = int(self.gaussians.get_xyz.shape[0]) if self.gaussians.get_xyz is not None else 0
+                bytes_per_pt = int(self.gaussians.get_bytes_per_gaussian(include_optimizer=True)) if hasattr(self.gaussians, "get_bytes_per_gaussian") else 224
+                final_map_bytes = final_count * bytes_per_pt
+                final_map_bits = final_map_bytes * 8
                 summary_file = os.path.join(save_dir, "pruning_summary.json")
                 with open(summary_file, "w", encoding="utf-8") as f:
                     json.dump({
@@ -407,6 +605,10 @@ class BackEnd(mp.Process):
                         "pruned_gaussians_bytes": p_bytes,
                         "pruned_size_mb": p_mb,
                         "final_gaussian_count": final_count,
+                        "bytes_per_gaussian": bytes_per_pt,
+                        "final_map_bytes": final_map_bytes,
+                        "final_map_bits": final_map_bits,
+                        "final_map_size_mb": round(final_map_bytes / (1024 ** 2), 4),
                     }, f, indent=2)
             except Exception:
                 pass
@@ -1003,8 +1205,16 @@ class BackEnd(mp.Process):
                     self.keyframe_optimizers = torch.optim.Adam(opt_params)
 
                     self.map(self.current_window, iters=iter_per_kf)
+                    if (self.use_custom_mm and not self.disable_memory_management) or self.surrogate_snapshot_enabled:
+                        self._sync_visibility_and_tracking_history(cur_frame_idx)
                     if not self.disable_memory_management:
                         self.map(self.current_window, prune=True)
+
+                    if self.surrogate_snapshot_enabled:
+                        self._snapshot_kf_counter += 1
+                        ckpt_intv = max(1, int(self.surrogate_snapshot_cfg.get("checkpoint_every_kf", 2)))
+                        if self._snapshot_kf_counter % ckpt_intv == 0:
+                            self.log_surrogate_snapshot(cur_frame_idx, reason="checkpoint")
                     
                     if not self.disable_memory_management:
                         if self.bitwise_controller is not None and self.multi_heuristic_pruner is not None:
@@ -1014,14 +1224,31 @@ class BackEnd(mp.Process):
                                 current_gaussian_count=self.gaussians.get_xyz.shape[0]
                             )
                             if status.should_prune and status.required_prune_count > 0:
-                                print(f"[BitwiseController Post-Map] VRAM ({status.current_vram_bytes / 1024**2:.1f} MB) > limit. "
-                                      f"Pruning {status.required_prune_count} points via multi-heuristic scoring...", flush=True)
+                                print(
+                                    f"[BitwiseController Post-Map] map ({status.map_gaussian_bytes / 1024**2:.2f} MB) "
+                                    f"/ VRAM ({status.current_vram_bytes / 1024**2:.1f} MB) > limit. "
+                                    f"Pruning {status.required_prune_count} weak Gaussians until within limit...",
+                                    flush=True,
+                                )
                                 scores = self.multi_heuristic_pruner.compute_all_scores(
                                     self.gaussians, current_frame=cur_frame_idx, scene_radius=self.cameras_extent
                                 )
-                                composite = self.multi_heuristic_pruner.compute_composite_score(scores)
+                                if self.surrogate_snapshot_enabled:
+                                    self.log_surrogate_snapshot(
+                                        cur_frame_idx, reason="post_map_threshold", precomputed_scores=scores
+                                    )
+                                ctx = self._build_pruner_context(cur_frame_idx, status)
+                                composite = self.multi_heuristic_pruner.compute_composite_score(scores, context_features=ctx)
+                                min_keep = (
+                                    self.bitwise_controller.min_map_survivors
+                                    if (
+                                        self.bitwise_controller.budget_mode != "map"
+                                        and self.gaussians.get_xyz.shape[0] > self.bitwise_controller.min_map_survivors
+                                    )
+                                    else 100
+                                )
                                 prune_mask = self.multi_heuristic_pruner.select_gaussians_to_prune(
-                                    composite, status.required_prune_count, min_survivors=100
+                                    composite, status.required_prune_count, min_survivors=min_keep
                                 )
                                 if prune_mask.any():
                                     self.gaussians.prune_points(prune_mask)

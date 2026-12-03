@@ -24,6 +24,7 @@ tum/
 # Benchmark Results, Experiment Logs & Outputs
 # ------------------------------------------------------------------------------
 benchmark_results/
+surrogate_results/
 results/
 output/
 outputs/
@@ -31,6 +32,7 @@ experiments/
 wandb/
 comparison_plots/
 **/benchmark_results/
+**/surrogate_results/
 **/results/
 **/output/
 **/outputs/
@@ -47,6 +49,7 @@ synthetic_memory_benchmark.png
 *.ply
 *.npz
 *.pt
+!models/*.pt
 *.pth
 *.ckpt
 

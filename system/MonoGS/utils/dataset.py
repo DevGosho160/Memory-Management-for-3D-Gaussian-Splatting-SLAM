@@ -413,10 +413,21 @@ class TUMDataset(MonocularDataset):
         super().__init__(args, path, config)
         dataset_path = config["Dataset"]["dataset_path"]
         parser = TUMParser(dataset_path)
-        self.num_imgs = parser.n_img
         self.color_paths = parser.color_paths
         self.depth_paths = parser.depth_paths
         self.poses = parser.poses
+
+        start_frame = int(config["Dataset"].get("start_frame", 0) or 0)
+        end_frame = config["Dataset"].get("end_frame", -1)
+        end_frame = int(end_frame) if (end_frame is not None and int(end_frame) > 0) else len(self.color_paths)
+        start_frame = max(0, min(start_frame, len(self.color_paths)))
+        end_frame = max(start_frame, min(end_frame, len(self.color_paths)))
+
+        self.color_paths = self.color_paths[start_frame:end_frame]
+        self.depth_paths = self.depth_paths[start_frame:end_frame]
+        self.poses = self.poses[start_frame:end_frame]
+        self.num_imgs = len(self.color_paths)
+
         max_frames = config["Dataset"].get("max_frames", -1)
         if max_frames is not None and max_frames > 0:
             self.num_imgs = min(self.num_imgs, int(max_frames))

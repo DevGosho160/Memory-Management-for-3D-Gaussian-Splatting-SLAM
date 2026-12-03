@@ -3,7 +3,8 @@
 Supports MonoGS and SGS-SLAM across multiple TUM RGB-D dataset sequences.
 Compares:
   - Unconstrained results ("none": memory management & pruning disabled, unbounded growth)
-  - Constrained results with Custom Pruning (Bitwise Memory Controller + Multi-Heuristic Pruning)
+  - Constrained results with Custom Pruning (Bitwise Memory Controller + Multi-Heuristic Linear Sum)
+  - Constrained results with Distilled MLP Pruning ("mlp": Bitwise Controller + 2-Layer MLP distilled from FT-Transformer)
   - Constrained results with Upstream Pruning (original MonoGS & SGS-SLAM baseline pruning)
 Sweeps across multiple VRAM constraints (e.g. 1.0, 2.0, 4.0, 8.0 GB) in a single run.
 Outputs per-run telemetry, plots, comparison data, and reconstructed 3D map trajectory videos.
@@ -21,18 +22,19 @@ DEFAULT_SYSTEMS = ["MonoGS"]#, "SGS-SLAM"]
 
 # Datasets to evaluate (TUM RGB-D sequences)
 # Options: any combination of ["fr1_desk", "fr2_xyz", "fr3_office"] or ["all"]
-DEFAULT_DATASETS = ["fr1_desk"]#, "fr2_xyz", "fr3_office"]
+DEFAULT_DATASETS = ["fr3_office"]#, "fr2_xyz", "fr3_office"]
 
 # Pruning & Memory Management modes to compare:
 #   * "none"     : Unconstrained (all pruning disabled, unbounded Gaussian accumulation)
-#   * "custom"   : Constrained via Bitwise Memory Controller + Multi-Heuristic Pruning
+#   * "custom"   : Constrained via Bitwise Memory Controller + Multi-Heuristic Linear Sum
+#   * "mlp"      : Constrained via Bitwise Memory Controller + Distilled 2-Layer MLP Pruner
 #   * "upstream" : Constrained via original system pruning mechanisms
-DEFAULT_PRUNING_MODES = ["upstream"]
+DEFAULT_PRUNING_MODES = ["upstream", "custom", "mlp", "none"]
 
-# VRAM memory constraints in GB to evaluate for constrained modes ("custom" & "upstream")
+# VRAM memory constraints in GB to evaluate for constrained modes ("custom", "mlp", & "upstream")
 # The suite runs each constrained mode across every constraint in this list.
 # Example: [1.0, 2.0, 4.0, 8.0]
-DEFAULT_VRAM_LIMITS_GB = [8.0]
+DEFAULT_VRAM_LIMITS_GB = [0.5, 1.0, 2.0, 4.0, 8.0]
 
 # Should unconstrained ("none") mode also be run at each VRAM constraint to test OOM?
 #   * False: Runs "none" once per dataset with unlimited memory (pure unconstrained baseline)
@@ -40,16 +42,23 @@ DEFAULT_VRAM_LIMITS_GB = [8.0]
 DEFAULT_RUN_NONE_PER_LIMIT = True
 
 # Default Heuristic Weights for Custom Multi-Heuristic Pruning
-# (Weights are normalized dynamically to sum to 1.0)
 DEFAULT_HEURISTIC_WEIGHTS = {
-    "opacity": 0.14,          # Opacity score (higher opacity = higher retention)
-    "visibility": 0.14,       # Keyframe observation / visibility frequency
-    "voxel_grid": 0.14,       # Spatial density (penalizes redundant clustered points)
-    "volume_based": 0.14,     # Covariance / volume (penalizes needle/floater splats)
-    "tracking_history": 0.14, # Recency / appearance frequency in tracking window
-    "det_random": 0.14,       # Deterministic SplitMix64 pseudo-random tie-breaker
-    "gaussian_size": 0.16,    # Gaussian bit size (smaller bit-count = higher retention score)
+    "opacity": 0.063234,
+    "visibility": 0.096545,
+    "voxel_grid": 0.033962,
+    "volume_based": 0.116167,
+    "tracking_history": 0.546762,
+    "det_random": 0.00084,
+    "gaussian_size": 0.14249,
 }
+
+# Distilled 2-layer MLP model file (produced by train_ft_transformer.py) used when memory_mode == "mlp"
+DEFAULT_MLP_MODEL_PATH = "models/distilled_pruner_mlp.pt"
+
+# Optional explicit Gaussian Map size cap in MB (when set, prunes strictly when
+# map_gaussian_size + incoming_gaussian_size > map_limit_mb; None = use vram_limit_gb)
+DEFAULT_MAP_LIMIT_MB = None
+DEFAULT_SINGLE_THREAD = False     # Set True for deterministic keyframe scheduling across runs
 
 # Output and Evaluation Settings
 DEFAULT_OUTPUT_DIR = "benchmark_results"
@@ -173,12 +182,20 @@ def setup_experiment_config(
     seed: int = 0,
     max_frames: Optional[int] = None,
     custom_python_exe: Optional[str] = None,
+    map_limit_mb: Optional[float] = None,
+    single_thread: bool = False,
+    mlp_model_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generates resolved configuration dictionary for an individual experiment."""
     seq_folder = TUM_SEQUENCES.get(dataset_key, dataset_key)
     dataset_path = os.path.abspath(os.path.join(REPO_ROOT, "datasets", "tum", seq_folder))
     abs_output_dir = os.path.abspath(output_dir)
     python_exe = get_python_executable(system, custom_python_exe)
+    resolved_mlp_path = None
+    if mlp_model_path:
+        resolved_mlp_path = os.path.abspath(
+            mlp_model_path if os.path.isabs(mlp_model_path) else os.path.join(REPO_ROOT, mlp_model_path)
+        )
 
     config_info = {
         "system": system,
@@ -187,7 +204,10 @@ def setup_experiment_config(
         "dataset_path": dataset_path,
         "memory_mode": memory_mode,
         "vram_limit_gb": vram_limit_gb,
+        "map_limit_mb": map_limit_mb,
+        "single_thread": bool(single_thread),
         "heuristic_weights": heuristic_weights,
+        "mlp_model_path": resolved_mlp_path,
         "output_dir": abs_output_dir,
         "eval_rendering": eval_rendering,
         "generate_video": generate_video,
@@ -281,11 +301,16 @@ if __name__ == "__main__":
     config["Results"]["color_refinement"] = False
     config["Dataset"]["dataset_path"] = "{dataset_path_esc}"
     config["Dataset"]["max_frames"] = {config_info["max_frames"] if config_info["max_frames"] is not None else -1}
+    if {bool(config_info.get("single_thread", False))}:
+        config["Dataset"]["single_thread"] = True
+        config["Training"]["single_thread"] = True
 
     # Configure Memory Management
     memory_mode = "{config_info["memory_mode"]}"
     vram_limit = {config_info["vram_limit_gb"] if config_info["vram_limit_gb"] is not None else "None"}
+    map_limit_mb = {config_info.get("map_limit_mb") if config_info.get("map_limit_mb") is not None else "None"}
     weights = {json.dumps(config_info["heuristic_weights"])}
+    mlp_model_path = {json.dumps(config_info.get("mlp_model_path"))}
 
     if vram_limit is not None:
         try:
@@ -300,16 +325,21 @@ if __name__ == "__main__":
         config["MemoryManagement"] = {{"disabled": True, "mode": "none", "vram_limit_gb": vram_limit}}
         config["vram_limit_gb"] = vram_limit
         print(f"[Runner] Running with Memory Management DISABLED (vram_limit={{vram_limit}} GB, expecting OOM under budget)")
-    elif memory_mode == "custom":
+    elif memory_mode in ("custom", "mlp"):
         config["MemoryManagement"] = {{
-            "mode": "custom",
+            "mode": memory_mode,
             "disabled": False,
             "vram_limit_gb": vram_limit,
+            "map_limit_mb": map_limit_mb,
+            "budget_mode": "map" if map_limit_mb is not None else "vram",
             "heuristic_weights": weights,
+            "mlp_model_path": mlp_model_path,
         }}
         config["use_custom_memory_controller"] = True
         config["vram_limit_gb"] = vram_limit
-        print(f"[Runner] Running with Bitwise Controller + Multi-Heuristic Pruning (limit={{vram_limit}} GB)")
+        config["map_limit_mb"] = map_limit_mb
+        label = "Distilled 2-Layer MLP Pruning" if memory_mode == "mlp" else "Multi-Heuristic Linear Pruning"
+        print(f"[Runner] Running with Bitwise Controller + {{label}} (vram={{vram_limit}} GB, map_limit={{map_limit_mb}} MB)")
     else: # upstream
         config["MemoryManagement"] = {{"mode": "upstream", "disabled": False}}
         if vram_limit is not None:
@@ -365,17 +395,37 @@ if __name__ == "__main__":
             except Exception:
                 pass
 
-        # Record peak memory & frames
+        # Record peak memory & frames (include BackEnd child process telemetry if present)
         vram_peak = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
         vram_reserved = torch.cuda.max_memory_reserved() if torch.cuda.is_available() else 0
+        try:
+            import csv as _csv
+            for _tcsv in sorted(glob.glob(os.path.join(output_dir, "telemetry_backend_*.csv"))):
+                with open(_tcsv, "r", newline="", encoding="utf-8") as _tf:
+                    for _row in _csv.DictReader(_tf):
+                        _alloc = _row.get("cuda_peak_allocated_bytes")
+                        _res = _row.get("cuda_peak_reserved_bytes")
+                        if _alloc:
+                            vram_peak = max(vram_peak, int(float(_alloc)))
+                        if _res:
+                            vram_reserved = max(vram_reserved, int(float(_res)))
+        except Exception:
+            pass
+
         final_count = slam.frontend.gaussians.get_xyz.shape[0] if hasattr(slam, "frontend") else 0
+        if hasattr(slam, "frontend") and hasattr(slam.frontend.gaussians, "get_bytes_per_gaussian"):
+            bytes_per_pt = int(slam.frontend.gaussians.get_bytes_per_gaussian(include_optimizer=True))
+        else:
+            bytes_per_pt = 224
+        final_map_bytes = int(final_count) * bytes_per_pt
 
         metrics.record_frame(
             frame_idx=total_frames,
             gaussian_count=final_count,
             vram_allocated_bytes=vram_peak,
             vram_reserved_bytes=vram_reserved,
-            frame_duration_s=time.time() - start_time
+            frame_duration_s=time.time() - start_time,
+            final_map_bytes=final_map_bytes,
         )
 
         # Collect pruning statistics from backend if saved
@@ -512,6 +562,7 @@ if __name__ == "__main__":
         "peak_vram_mb": None,
         "fps": None,
         "final_gaussians": None,
+        "final_map_bits": None,
         "pruned_gaussians": None,
         "pruned_size_mb": None,
     }
@@ -529,6 +580,7 @@ if __name__ == "__main__":
                 result_data["peak_vram_mb"] = summary.get("peak_vram_allocated_mb")
                 result_data["fps"] = summary.get("mean_fps")
                 result_data["final_gaussians"] = summary.get("final_gaussian_count")
+                result_data["final_map_bits"] = summary.get("final_map_bits")
                 result_data["pruned_gaussians"] = summary.get("pruned_gaussians_count")
                 result_data["pruned_size_mb"] = summary.get("pruned_size_mb")
             except Exception:
@@ -586,8 +638,26 @@ if __name__ == "__main__":
                     result_data["pruned_gaussians"] = pdata.get("pruned_gaussians_count", 0)
                 if result_data["pruned_size_mb"] is None:
                     result_data["pruned_size_mb"] = pdata.get("pruned_size_mb", 0.0)
+                if result_data["final_map_bits"] is None and pdata.get("final_map_bits") is not None:
+                    result_data["final_map_bits"] = int(pdata["final_map_bits"])
         except Exception:
             pass
+
+    # Ensure MonoGS Peak VRAM includes BackEnd child process peak if higher
+    try:
+        be_peak_bytes = 0
+        for tcsv in sorted(glob.glob(os.path.join(output_dir, "telemetry_backend_*.csv"))):
+            with open(tcsv, "r", newline="", encoding="utf-8") as tf:
+                for row in csv.DictReader(tf):
+                    alloc = row.get("cuda_peak_allocated_bytes")
+                    if alloc:
+                        be_peak_bytes = max(be_peak_bytes, int(float(alloc)))
+        if be_peak_bytes > 0:
+            be_peak_mb = be_peak_bytes / (1024 ** 2)
+            if result_data["peak_vram_mb"] is None or be_peak_mb > float(result_data["peak_vram_mb"]):
+                result_data["peak_vram_mb"] = be_peak_mb
+    except Exception:
+        pass
 
     if config_info["memory_mode"] == "none":
         result_data["pruned_gaussians"] = 0
@@ -675,7 +745,10 @@ config = dict(
     disable_memory_management={True if config_info["memory_mode"] == "none" else False},
     memory_management="{config_info["memory_mode"]}",
     vram_limit_gb={config_info["vram_limit_gb"] if config_info["vram_limit_gb"] is not None else "None"},
+    map_limit_mb={config_info.get("map_limit_mb") if config_info.get("map_limit_mb") is not None else "None"},
+    budget_mode="{"map" if config_info.get("map_limit_mb") is not None else "auto"}",
     heuristic_weights={config_info["heuristic_weights"]},
+    mlp_model_path={json.dumps(config_info.get("mlp_model_path"))},
     data=dict(
         basedir="{repo_root_esc}/datasets/tum",
         gradslam_data_cfg="{repo_root_esc}/system/SGS-SLAM/configs/data/tum.yaml",
@@ -764,8 +837,10 @@ config = dict(
 
     if config_info["memory_mode"] == "none":
         cmd.append("--disable-memory-management")
-    elif config_info["memory_mode"] == "custom":
-        cmd.extend(["--memory-management", "custom"])
+    elif config_info["memory_mode"] in ("custom", "mlp"):
+        cmd.extend(["--memory-management", config_info["memory_mode"]])
+        if config_info["memory_mode"] == "mlp" and config_info.get("mlp_model_path"):
+            cmd.extend(["--mlp-model-path", str(config_info["mlp_model_path"])])
     elif config_info["memory_mode"] == "upstream":
         cmd.extend(["--memory-management", "upstream"])
 
@@ -804,6 +879,7 @@ config = dict(
         "peak_vram_mb": None,
         "fps": None,
         "final_gaussians": None,
+        "final_map_bits": None,
         "pruned_gaussians": None,
         "pruned_size_mb": None,
     }
@@ -854,6 +930,11 @@ config = dict(
                 result_data["final_gaussians"] = int(line.split(":")[-1].strip())
             except Exception:
                 pass
+        elif "Final Map Size Bits:" in line:
+            try:
+                result_data["final_map_bits"] = int(line.split(":")[-1].strip())
+            except Exception:
+                pass
         elif "Pruned Gaussian Count:" in line:
             try:
                 result_data["pruned_gaussians"] = int(line.split(":")[-1].strip())
@@ -879,6 +960,8 @@ config = dict(
                         result_data["pruned_gaussians"] = pdata.get("pruned_gaussians_count", 0)
                     if result_data["pruned_size_mb"] is None:
                         result_data["pruned_size_mb"] = pdata.get("pruned_size_mb", 0.0)
+                    if result_data["final_map_bits"] is None and pdata.get("final_map_bits") is not None:
+                        result_data["final_map_bits"] = int(pdata["final_map_bits"])
             except Exception:
                 pass
 
@@ -967,8 +1050,8 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
         "",
         "## Summary Results Table",
         "",
-        "| System | Dataset | Memory Mode | VRAM Limit | Status | ATE RMSE (cm) | PSNR (dB) | SSIM | Peak VRAM (MB) | Pruned Gaussians | Pruned Size (MB) | FPS | Runtime (s) |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| System | Dataset | Memory Mode | VRAM Limit | Status | ATE RMSE (cm) | PSNR (dB) | SSIM | Peak VRAM (MB) | Final Gaussians | Final Map (Mbits) | Pruned Gaussians | Pruned Size (MB) | FPS | Runtime (s) |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
 
     for r in results_list:
@@ -977,6 +1060,8 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
         psnr_str = f"{r['psnr']:.2f}" if r["psnr"] is not None else "-"
         ssim_str = f"{r['ssim']:.3f}" if r["ssim"] is not None else "-"
         vram_str = f"{r['peak_vram_mb']:.1f}" if r["peak_vram_mb"] is not None else "-"
+        final_cnt_str = f"{r['final_gaussians']:,}" if r.get("final_gaussians") is not None else "-"
+        final_mbits_str = f"{r['final_map_bits'] / 1e6:.2f}" if r.get("final_map_bits") is not None else "-"
         fps_str = f"{r['fps']:.2f}" if r["fps"] is not None else "-"
         runtime_str = f"{r['wall_time_s']:.1f}" if r["wall_time_s"] is not None else "-"
         pruned_count_str = f"{r['pruned_gaussians']:,}" if r.get("pruned_gaussians") is not None else "0"
@@ -990,7 +1075,7 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
             status_display = raw_status
 
         md_lines.append(
-            f"| {r['system']} | {r['dataset']} | **{r['memory_mode'].upper()}** | {limit_str} | {status_display} | {ate_str} | {psnr_str} | {ssim_str} | {vram_str} | {pruned_count_str} | {pruned_size_str} | {fps_str} | {runtime_str} |"
+            f"| {r['system']} | {r['dataset']} | **{r['memory_mode'].upper()}** | {limit_str} | {status_display} | {ate_str} | {psnr_str} | {ssim_str} | {vram_str} | {final_cnt_str} | {final_mbits_str} | {pruned_count_str} | {pruned_size_str} | {fps_str} | {runtime_str} |"
         )
 
     md_lines.extend([
@@ -1001,8 +1086,11 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
         "  - In the presence of a strict PyTorch GPU allocator ceiling, Gaussian accumulation and optimizer moments grow unbounded until hitting the hardware/allocator limit, triggering a clean `torch.cuda.OutOfMemoryError` (`OOM_Crash (Expected)`). This experimentally verifies that memory management is strictly necessary.",
         "- **Custom Multi-Heuristic Pruning (`CUSTOM`)**:",
         "  - The Bitwise Memory Controller continuously tracks VRAM footprint + incoming Gaussian bytes.",
-        "  - Uses the 7-heuristic scoring mechanism (opacity, visibility, voxel grid spatial density, volume/covariance, tracking history frequency, deterministic pseudo-random tie-breaker, and Gaussian bit size) to evict low-utility Gaussians before keyframe optimization.",
+        "  - Uses the 7-heuristic linear weighted-sum scoring mechanism (opacity, visibility, voxel grid spatial density, volume/covariance, tracking history frequency, deterministic pseudo-random tie-breaker, and Gaussian bit size) to evict low-utility Gaussians before keyframe optimization.",
         "  - Inactive keyframe image tensors are offloaded to host memory (`.cpu()`) and dynamic safety headroom buffers are reserved, enabling reliable execution within tight VRAM bounds.",
+        "- **Distilled 2-Layer MLP Pruning (`MLP`)**:",
+        "  - Uses the same strict Bitwise Memory Controller budget enforcement (`incoming + map > limit`), replacing the linear sum with a compact 2-layer MLP distilled from an offline FT-Transformer.",
+        "  - Incorporates non-linear interactions across the 7 pruning heuristics plus memory fullness ratio, map size scale, and trajectory progress.",
         "- **Upstream Baseline Pruning (`UPSTREAM`)**:",
         "  - Employs original MonoGS / SGS-SLAM heuristic thresholds (e.g. static opacity / scale bounds).",
         "",
@@ -1027,6 +1115,12 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
         datasets = sorted(list(set(r["dataset"] for r in results_list)))
         systems = sorted(list(set(r["system"] for r in results_list)))
 
+        constrained_styles = [
+            ("custom", "Custom Pruning", "#1f77b4", "o-"),
+            ("mlp", "Distilled MLP Pruning", "#2ca02c", "^-"),
+            ("upstream", "Upstream Pruning", "#ff7f0e", "s-"),
+        ]
+
         # Group data for plotting
         for seq in datasets:
             for sys_name in systems:
@@ -1034,29 +1128,31 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
                 if not subset:
                     continue
 
-                # Filter custom and upstream points with numerical limits
+                # Filter constrained points with numerical limits
                 limits = sorted(list(set(r["vram_limit_gb"] for r in subset if r["vram_limit_gb"] is not None)))
                 if not limits:
                     continue
 
-                # Plot Peak VRAM vs Limit
-                fig, ax = plt.subplots(figsize=(8, 5))
-                bar_width = 0.35
+                present_modes = {str(r.get("memory_mode", "")).lower() for r in subset if r.get("memory_mode") != "none"}
+                active_styles = [st for st in constrained_styles if st[0] in present_modes]
+                if not active_styles:
+                    active_styles = [st for st in constrained_styles if st[0] in ("custom", "upstream")]
+
+                n_modes = len(active_styles)
+                bar_width = min(0.28, 0.80 / max(n_modes, 1))
                 x = np.arange(len(limits))
-
-                custom_vram = []
-                upstream_vram = []
-                for lim in limits:
-                    c_pt = next((r for r in subset if r["memory_mode"] == "custom" and r["vram_limit_gb"] == lim), None)
-                    u_pt = next((r for r in subset if r["memory_mode"] == "upstream" and r["vram_limit_gb"] == lim), None)
-                    custom_vram.append(c_pt["peak_vram_mb"] if c_pt and c_pt["peak_vram_mb"] else 0)
-                    upstream_vram.append(u_pt["peak_vram_mb"] if u_pt and u_pt["peak_vram_mb"] else 0)
-
-                ax.bar(x - bar_width/2, custom_vram, bar_width, label="Custom Pruning", color="#1f77b4")
-                ax.bar(x + bar_width/2, upstream_vram, bar_width, label="Upstream Pruning", color="#ff7f0e")
-
-                # Add unconstrained baseline horizontal line if available
                 none_pt = next((r for r in subset if r["memory_mode"] == "none" and r["peak_vram_mb"]), None)
+
+                # Plot Peak VRAM vs Limit
+                fig, ax = plt.subplots(figsize=(8.5, 5))
+                for m_idx, (mode_key, mode_label, color, _) in enumerate(active_styles):
+                    offset = (m_idx - (n_modes - 1) / 2.0) * bar_width
+                    vals = [
+                        next((r["peak_vram_mb"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("peak_vram_mb")), 0)
+                        for lim in limits
+                    ]
+                    ax.bar(x + offset, vals, bar_width, label=mode_label, color=color)
+
                 if none_pt:
                     ax.axhline(none_pt["peak_vram_mb"], color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_pt['peak_vram_mb']:.0f} MB)")
 
@@ -1074,22 +1170,18 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
                 plt.close(fig)
 
                 # Plot Trajectory ATE RMSE vs Limit
-                fig, ax = plt.subplots(figsize=(8, 5))
-                c_ate = [next((r["ate_rmse_m"]*100 for r in subset if r["memory_mode"] == "custom" and r["vram_limit_gb"] == lim and r["ate_rmse_m"]), None) for lim in limits]
-                u_ate = [next((r["ate_rmse_m"]*100 for r in subset if r["memory_mode"] == "upstream" and r["vram_limit_gb"] == lim and r["ate_rmse_m"]), None) for lim in limits]
+                fig, ax = plt.subplots(figsize=(8.5, 5))
+                for mode_key, mode_label, color, fmt in active_styles:
+                    pts = [
+                        (lim, next((r["ate_rmse_m"] * 100.0 for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("ate_rmse_m") is not None), None))
+                        for lim in limits
+                    ]
+                    valid_pts = [(l, a) for l, a in pts if a is not None]
+                    if valid_pts:
+                        ax.plot([l for l, _ in valid_pts], [a for _, a in valid_pts], fmt, label=mode_label, color=color, linewidth=2)
 
-                valid_limits_c = [l for l, a in zip(limits, c_ate) if a is not None]
-                valid_c_ate = [a for a in c_ate if a is not None]
-                valid_limits_u = [l for l, a in zip(limits, u_ate) if a is not None]
-                valid_u_ate = [a for a in u_ate if a is not None]
-
-                if valid_c_ate:
-                    ax.plot(valid_limits_c, valid_c_ate, "o-", label="Custom Pruning", color="#1f77b4", linewidth=2)
-                if valid_u_ate:
-                    ax.plot(valid_limits_u, valid_u_ate, "s-", label="Upstream Pruning", color="#ff7f0e", linewidth=2)
-
-                if none_pt and none_pt["ate_rmse_m"]:
-                    ax.axhline(none_pt["ate_rmse_m"]*100, color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_pt['ate_rmse_m']*100:.2f} cm)")
+                if none_pt and none_pt.get("ate_rmse_m") is not None:
+                    ax.axhline(none_pt["ate_rmse_m"] * 100.0, color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_pt['ate_rmse_m']*100:.2f} cm)")
 
                 ax.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
                 ax.set_ylabel("Trajectory ATE RMSE (cm)", fontsize=11, fontweight="bold")
@@ -1103,21 +1195,17 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
                 plt.close(fig)
 
                 # Plot PSNR Quality vs Limit
-                fig, ax = plt.subplots(figsize=(8, 5))
-                c_psnr = [next((r["psnr"] for r in subset if r["memory_mode"] == "custom" and r["vram_limit_gb"] == lim and r["psnr"]), None) for lim in limits]
-                u_psnr = [next((r["psnr"] for r in subset if r["memory_mode"] == "upstream" and r["vram_limit_gb"] == lim and r["psnr"]), None) for lim in limits]
+                fig, ax = plt.subplots(figsize=(8.5, 5))
+                for mode_key, mode_label, color, fmt in active_styles:
+                    pts = [
+                        (lim, next((r["psnr"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("psnr") is not None), None))
+                        for lim in limits
+                    ]
+                    valid_pts = [(l, p) for l, p in pts if p is not None]
+                    if valid_pts:
+                        ax.plot([l for l, _ in valid_pts], [p for _, p in valid_pts], fmt, label=mode_label, color=color, linewidth=2)
 
-                valid_limits_cp = [l for l, p in zip(limits, c_psnr) if p is not None]
-                valid_c_psnr = [p for p in c_psnr if p is not None]
-                valid_limits_up = [l for l, p in zip(limits, u_psnr) if p is not None]
-                valid_u_psnr = [p for p in u_psnr if p is not None]
-
-                if valid_c_psnr:
-                    ax.plot(valid_limits_cp, valid_c_psnr, "o-", label="Custom Pruning", color="#1f77b4", linewidth=2)
-                if valid_u_psnr:
-                    ax.plot(valid_limits_up, valid_u_psnr, "s-", label="Upstream Pruning", color="#ff7f0e", linewidth=2)
-
-                if none_pt and none_pt["psnr"]:
+                if none_pt and none_pt.get("psnr") is not None:
                     ax.axhline(none_pt["psnr"], color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_pt['psnr']:.2f} dB)")
 
                 ax.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
@@ -1132,25 +1220,20 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
                 plt.close(fig)
 
                 # Plot Pruned Gaussians Count & Size vs Limit
-                fig, (ax_cnt, ax_sz) = plt.subplots(1, 2, figsize=(14, 5))
-                bar_width = 0.35
-                x = np.arange(len(limits))
+                fig, (ax_cnt, ax_sz) = plt.subplots(1, 2, figsize=(14.5, 5))
+                for m_idx, (mode_key, mode_label, color, _) in enumerate(active_styles):
+                    offset = (m_idx - (n_modes - 1) / 2.0) * bar_width
+                    cnt_vals = [
+                        next((r["pruned_gaussians"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("pruned_gaussians") is not None), 0)
+                        for lim in limits
+                    ]
+                    sz_vals = [
+                        next((r["pruned_size_mb"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("pruned_size_mb") is not None), 0.0)
+                        for lim in limits
+                    ]
+                    ax_cnt.bar(x + offset, cnt_vals, bar_width, label=mode_label, color=color)
+                    ax_sz.bar(x + offset, sz_vals, bar_width, label=mode_label, color=color)
 
-                custom_pruned_cnt = []
-                upstream_pruned_cnt = []
-                custom_pruned_sz = []
-                upstream_pruned_sz = []
-                for lim in limits:
-                    c_pt = next((r for r in subset if r["memory_mode"] == "custom" and r["vram_limit_gb"] == lim), None)
-                    u_pt = next((r for r in subset if r["memory_mode"] == "upstream" and r["vram_limit_gb"] == lim), None)
-                    custom_pruned_cnt.append(c_pt["pruned_gaussians"] if c_pt and c_pt.get("pruned_gaussians") is not None else 0)
-                    upstream_pruned_cnt.append(u_pt["pruned_gaussians"] if u_pt and u_pt.get("pruned_gaussians") is not None else 0)
-                    custom_pruned_sz.append(c_pt["pruned_size_mb"] if c_pt and c_pt.get("pruned_size_mb") is not None else 0.0)
-                    upstream_pruned_sz.append(u_pt["pruned_size_mb"] if u_pt and u_pt.get("pruned_size_mb") is not None else 0.0)
-
-                # Subplot 1: Pruned Gaussians Count
-                ax_cnt.bar(x - bar_width/2, custom_pruned_cnt, bar_width, label="Custom Pruning", color="#1f77b4")
-                ax_cnt.bar(x + bar_width/2, upstream_pruned_cnt, bar_width, label="Upstream Pruning", color="#ff7f0e")
                 ax_cnt.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
                 ax_cnt.set_ylabel("Pruned Gaussians (Count)", fontsize=11, fontweight="bold")
                 ax_cnt.set_title(f"{sys_name} - Pruned Gaussians Count ({seq})", fontsize=12, fontweight="bold")
@@ -1159,9 +1242,6 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
                 ax_cnt.legend(frameon=True)
                 ax_cnt.grid(True, linestyle=":", alpha=0.6)
 
-                # Subplot 2: Pruned Memory Footprint (MB)
-                ax_sz.bar(x - bar_width/2, custom_pruned_sz, bar_width, label="Custom Pruning", color="#1f77b4")
-                ax_sz.bar(x + bar_width/2, upstream_pruned_sz, bar_width, label="Upstream Pruning", color="#ff7f0e")
                 ax_sz.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
                 ax_sz.set_ylabel("Pruned Memory Footprint (MB)", fontsize=11, fontweight="bold")
                 ax_sz.set_title(f"{sys_name} - Pruned VRAM Footprint ({seq})", fontsize=12, fontweight="bold")
@@ -1172,6 +1252,49 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
 
                 plt.tight_layout()
                 fig.savefig(os.path.join(plots_dir, f"{sys_name}_{seq}_pruning_comparison.png"), dpi=150)
+                plt.close(fig)
+
+                # Plot Final Map Size (# Gaussians & Bits) vs Limit
+                fig, (ax_fcnt, ax_fbits) = plt.subplots(1, 2, figsize=(14.5, 5))
+                for m_idx, (mode_key, mode_label, color, _) in enumerate(active_styles):
+                    offset = (m_idx - (n_modes - 1) / 2.0) * bar_width
+                    f_cnt_vals = [
+                        next((r["final_gaussians"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("final_gaussians") is not None), 0)
+                        for lim in limits
+                    ]
+                    f_bits_vals = [
+                        next((r["final_map_bits"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("final_map_bits") is not None), 0)
+                        for lim in limits
+                    ]
+                    ax_fcnt.bar(x + offset, f_cnt_vals, bar_width, label=mode_label, color=color)
+                    ax_fbits.bar(x + offset, f_bits_vals, bar_width, label=mode_label, color=color)
+
+                none_fcnt = next((r["final_gaussians"] for r in subset if r["memory_mode"] == "none" and r.get("final_gaussians") is not None), None)
+                if none_fcnt is not None:
+                    ax_fcnt.axhline(none_fcnt, color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_fcnt:,})")
+                none_fbits = next((r["final_map_bits"] for r in subset if r["memory_mode"] == "none" and r.get("final_map_bits") is not None), None)
+                if none_fbits is not None:
+                    ax_fbits.axhline(none_fbits, color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_fbits:,} bits)")
+
+                ax_fcnt.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
+                ax_fcnt.set_ylabel("Final Map Size (# Gaussians)", fontsize=11, fontweight="bold")
+                ax_fcnt.set_title(f"{sys_name} - Final Map Gaussians ({seq})", fontsize=12, fontweight="bold")
+                ax_fcnt.set_xticks(x)
+                ax_fcnt.set_xticklabels([f"{l} GB" for l in limits])
+                ax_fcnt.legend(frameon=True)
+                ax_fcnt.grid(True, linestyle=":", alpha=0.6)
+
+                ax_fbits.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
+                ax_fbits.set_ylabel("Final Map Size (Bits)", fontsize=11, fontweight="bold")
+                ax_fbits.set_title(f"{sys_name} - Final Map Size in Bits ({seq})", fontsize=12, fontweight="bold")
+                ax_fbits.set_xticks(x)
+                ax_fbits.set_xticklabels([f"{l} GB" for l in limits])
+                ax_fbits.ticklabel_format(axis="y", style="scientific", scilimits=(6, 6))
+                ax_fbits.legend(frameon=True)
+                ax_fbits.grid(True, linestyle=":", alpha=0.6)
+
+                plt.tight_layout()
+                fig.savefig(os.path.join(plots_dir, f"{sys_name}_{seq}_final_map_size_comparison.png"), dpi=150)
                 plt.close(fig)
 
     except Exception as e:
@@ -1188,13 +1311,21 @@ def main():
     parser.add_argument("--dataset", type=str, default=None,
                         help="TUM sequence(s): 'fr1_desk', 'fr2_xyz', 'fr3_office', 'all', or comma-separated. Default uses script CONFIG.")
     parser.add_argument("--pruning-modes", "--memory-management", dest="pruning_modes", type=str, default=None,
-                        help="Pruning modes: 'none', 'custom', 'upstream', 'all', or comma-separated. Default uses script CONFIG.")
+                        help="Pruning modes: 'none', 'custom', 'mlp', 'upstream', 'all', or comma-separated. Default uses script CONFIG.")
+    parser.add_argument("--mlp-model-path", type=str, default=None,
+                        help=f"Path to distilled 2-layer MLP model file for 'mlp' mode (defaults to '{DEFAULT_MLP_MODEL_PATH}').")
     parser.add_argument("--vram-limits-gb", "--vram-limit-gb", dest="vram_limits_gb", type=str, default=None,
                         help="VRAM constraints in GB: comma-separated list e.g. '1.0,2.0,4.0,8.0'. Default uses script CONFIG.")
+    parser.add_argument("--map-limit-mb", type=float, default=None,
+                        help="Explicit Gaussian map memory budget in MB (prunes when incoming + map > limit).")
+    parser.add_argument("--single-thread", action="store_true", default=None,
+                        help="Force deterministic single-thread mapping schedule in MonoGS for fair policy comparisons.")
     parser.add_argument("--none-per-limit", action="store_true", default=None,
                         help="Run 'none' mode across all VRAM limits to test OOM, rather than once unconstrained.")
     parser.add_argument("--weights", type=str, default=None,
-                        help="Heuristic weights: JSON string or comma-separated (opacity,vis,voxel,volume,tracking,rand).")
+                        help="Heuristic weights: JSON string or comma-separated (opacity,vis,voxel,volume,tracking,rand,size).")
+    parser.add_argument("--weights-file", type=str, default=None,
+                        help="Optional path to surrogate_weights.json generated by train_surrogate_weights.py.")
     parser.add_argument("--output-dir", type=str, default=None,
                         help=f"Output root directory for benchmark runs (defaults to '{DEFAULT_OUTPUT_DIR}').")
     parser.add_argument("--run-name", type=str, default=None,
@@ -1238,13 +1369,16 @@ def main():
             datasets = list(DEFAULT_DATASETS)
 
     # 3. Resolve Pruning Modes
+    mode_aliases = {"ft_mlp": "mlp", "distilled_mlp": "mlp"}
     if args.pruning_modes:
-        if args.pruning_modes.lower() in ["all", "both"]:
-            pruning_modes = ["none", "custom", "upstream"]
+        if args.pruning_modes.lower() == "all":
+            pruning_modes = ["none", "custom", "mlp", "upstream"]
+        elif args.pruning_modes.lower() == "both":
+            pruning_modes = ["custom", "upstream"]
         else:
-            pruning_modes = [m.strip().lower() for m in args.pruning_modes.split(",") if m.strip()]
+            pruning_modes = [mode_aliases.get(m.strip().lower(), m.strip().lower()) for m in args.pruning_modes.split(",") if m.strip()]
     else:
-        pruning_modes = list(DEFAULT_PRUNING_MODES)
+        pruning_modes = [mode_aliases.get(m.lower(), m.lower()) for m in DEFAULT_PRUNING_MODES]
 
     # 4. Resolve VRAM Limits
     if args.vram_limits_gb:
@@ -1254,6 +1388,12 @@ def main():
 
     run_none_per_limit = args.none_per_limit if args.none_per_limit is not None else DEFAULT_RUN_NONE_PER_LIMIT
     weights = parse_weights(args.weights)
+    if args.weights_file and os.path.exists(args.weights_file) and not args.weights:
+        with open(args.weights_file, "r", encoding="utf-8") as wf:
+            wdata = json.load(wf)
+            loaded = wdata.get("recommended_weights", wdata)
+            if isinstance(loaded, dict):
+                weights.update(loaded)
     output_dir_root = args.output_dir if args.output_dir else DEFAULT_OUTPUT_DIR
     eval_rendering = args.eval_rendering if args.eval_rendering is not None else DEFAULT_EVAL_RENDERING
     generate_video = not args.no_video if args.no_video else DEFAULT_GENERATE_VIDEO
@@ -1261,6 +1401,12 @@ def main():
     seed = args.seed if args.seed is not None else DEFAULT_SEED
     max_frames = args.max_frames if args.max_frames is not None else DEFAULT_MAX_FRAMES
     python_exe = args.python_exe if args.python_exe else DEFAULT_PYTHON_EXE
+    map_limit_mb = args.map_limit_mb if args.map_limit_mb is not None else DEFAULT_MAP_LIMIT_MB
+    single_thread = args.single_thread if args.single_thread is not None else DEFAULT_SINGLE_THREAD
+    mlp_model_path = args.mlp_model_path if args.mlp_model_path is not None else DEFAULT_MLP_MODEL_PATH
+    resolved_mlp_path = os.path.abspath(
+        mlp_model_path if os.path.isabs(mlp_model_path) else os.path.join(REPO_ROOT, mlp_model_path)
+    )
 
     # Build execution matrix
     plan: List[Tuple[str, str, str, Optional[float]]] = []
@@ -1295,6 +1441,9 @@ def main():
     print(f"Total Combinations  : {len(plan)}")
     print(f"Consolidated Dir    : {run_output_root}")
     print(f"Heuristic Weights   : {json.dumps(weights)}")
+    if "mlp" in pruning_modes:
+        mlp_exists = os.path.exists(resolved_mlp_path)
+        print(f"2-Layer MLP Model   : {resolved_mlp_path} ({'found' if mlp_exists else 'MISSING - run train_ft_transformer.py'})")
     print("=" * 78)
 
     print("\nPlanned Experiment Matrix:")
@@ -1311,7 +1460,7 @@ def main():
     fieldnames = [
         "system", "dataset", "memory_mode", "vram_limit_gb", "status",
         "ate_rmse_m", "psnr", "ssim", "lpips", "peak_vram_mb", "fps",
-        "final_gaussians", "pruned_gaussians", "pruned_size_mb", "wall_time_s"
+        "final_gaussians", "final_map_bits", "pruned_gaussians", "pruned_size_mb", "wall_time_s"
     ]
 
     # Load existing results if CSV already exists to consolidate multiple runs in one directory
@@ -1325,14 +1474,11 @@ def main():
                     parsed_row["vram_limit_gb"] = float(row["vram_limit_gb"]) if row.get("vram_limit_gb") and row["vram_limit_gb"] not in ["", "None"] else None
                     for flt_col in ["ate_rmse_m", "psnr", "ssim", "lpips", "peak_vram_mb", "fps", "pruned_size_mb", "wall_time_s"]:
                         parsed_row[flt_col] = float(row[flt_col]) if row.get(flt_col) and row[flt_col] not in ["", "None"] else None
-                    if row.get("final_gaussians") and row["final_gaussians"] not in ["", "None"]:
-                        parsed_row["final_gaussians"] = int(row["final_gaussians"])
-                    else:
-                        parsed_row["final_gaussians"] = None
-                    if row.get("pruned_gaussians") and row["pruned_gaussians"] not in ["", "None"]:
-                        parsed_row["pruned_gaussians"] = int(row["pruned_gaussians"])
-                    else:
-                        parsed_row["pruned_gaussians"] = None
+                    for int_col in ["final_gaussians", "final_map_bits", "pruned_gaussians"]:
+                        if row.get(int_col) and row[int_col] not in ["", "None"]:
+                            parsed_row[int_col] = int(row[int_col])
+                        else:
+                            parsed_row[int_col] = None
                     key = (parsed_row["system"], parsed_row["dataset"], parsed_row["memory_mode"], parsed_row["vram_limit_gb"])
                     results_map[key] = parsed_row
             print(f"[*] Loaded {len(results_map)} existing benchmark results from: {csv_path}")
@@ -1358,6 +1504,9 @@ def main():
             seed=seed,
             max_frames=max_frames,
             custom_python_exe=python_exe,
+            map_limit_mb=map_limit_mb,
+            single_thread=single_thread,
+            mlp_model_path=resolved_mlp_path,
         )
 
         if sys_name == "MonoGS":

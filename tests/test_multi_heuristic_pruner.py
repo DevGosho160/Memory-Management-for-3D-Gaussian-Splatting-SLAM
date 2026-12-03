@@ -104,11 +104,11 @@ class TestMultiHeuristicPruner(unittest.TestCase):
         scores = compute_gaussian_size_score(None, explicit_bit_sizes=bits)
         self.assertEqual(scores.shape[0], 3)
         self.assertTrue(torch.all(scores >= 0.0) and torch.all(scores <= 1.0))
-        # Smaller gaussians (by # bits) must receive HIGHER scores
-        self.assertGreater(scores[0].item(), scores[1].item())
-        self.assertGreater(scores[1].item(), scores[2].item())
-        self.assertAlmostEqual(scores[0].item(), 1.0, places=4)
-        self.assertAlmostEqual(scores[2].item(), 0.0, places=4)
+        # Larger gaussians (by # bits) receive HIGHER scores after polarity update
+        self.assertLess(scores[0].item(), scores[1].item())
+        self.assertLess(scores[1].item(), scores[2].item())
+        self.assertAlmostEqual(scores[0].item(), 0.0, places=4)
+        self.assertAlmostEqual(scores[2].item(), 1.0, places=4)
 
         # Also verify alias
         alias_scores = compute_bit_size_score(None, explicit_bit_sizes=bits)
@@ -164,6 +164,37 @@ class TestMultiHeuristicPruner(unittest.TestCase):
         # Sum of softmax weights must equal 1.0
         self.assertAlmostEqual(weights.sum().item(), 1.0, places=5)
         self.assertTrue(torch.all(weights >= 0.0) and torch.all(weights <= 1.0))
+
+    def test_voxel_representative_and_lifetime_visibility(self):
+        # 5 dense points in same voxel; point 2 has highest opacity so it should stay at 1.0
+        xyz = torch.tensor([
+            [1.00, 1.00, 1.00],
+            [1.01, 1.01, 1.01],
+            [1.02, 1.02, 1.02],
+            [1.03, 1.03, 1.03],
+            [1.04, 1.04, 1.04],
+        ], dtype=torch.float32)
+        opacities = torch.tensor([0.2, 0.3, 0.95, 0.4, 0.1], dtype=torch.float32)
+        v_scores = compute_voxel_grid_score(xyz, voxel_size=0.1, representative_opacities=opacities)
+        self.assertAlmostEqual(v_scores[2].item(), 1.0, places=5)
+        self.assertLess(v_scores[0].item(), 0.6)
+
+        # Lifetime visibility persists after the 20-frame sliding window moves far past frame 0
+        pruner = MultiHeuristicPruner(tracking_window_frames=5, seed=42)
+        pruner.record_tracking_hit([10, 11], current_frame=0)
+        pruner.record_tracking_hit([10], current_frame=1)
+        mock_data = {
+            "means3D": xyz[:3],
+            "logit_opacities": torch.zeros((3, 1)),
+            "log_scales": torch.full((3, 3), -3.0),
+            "visibility": torch.tensor([0.0, 0.0, 0.0]),
+            "ids": torch.tensor([10, 11, 12]),
+        }
+        scores = pruner.compute_all_scores(mock_data, current_frame=100)
+        # ID 10 seen 2x lifetime, ID 11 seen 1x, ID 12 seen 0x even though frame=100 > window=5
+        self.assertGreater(scores["visibility"][0].item(), scores["visibility"][1].item())
+        self.assertGreater(scores["visibility"][1].item(), scores["visibility"][2].item())
+        self.assertAlmostEqual(scores["visibility"][2].item(), 0.0, places=5)
 
 
 if __name__ == "__main__":

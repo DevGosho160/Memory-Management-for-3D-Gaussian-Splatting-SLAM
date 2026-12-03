@@ -15,6 +15,25 @@ from .multi_heuristic_pruner import (
 )
 from .metrics_tracker import MetricsTracker
 from .video_renderer import MapVideoRenderer
+from .surrogate_trainer import (
+    compute_taylor_opacity_sensitivity,
+    save_surrogate_snapshot,
+    load_surrogate_snapshots,
+    train_and_analyze_surrogates,
+    save_surrogate_analysis_artifacts,
+)
+from .transformer_pruner import (
+    CONTEXT_FEATURE_NAMES,
+    ALL_TRANSFORMER_FEATURES,
+    FTTransformerPruner,
+    DistilledPruningMLP,
+    compute_context_feature_vector,
+    load_contextual_snapshots,
+    train_and_analyze_transformer_and_mlp,
+    save_transformer_analysis_artifacts,
+    save_distilled_mlp,
+    load_distilled_mlp,
+)
 
 __all__ = [
     "BitwiseMemoryController",
@@ -31,4 +50,19 @@ __all__ = [
     "compute_bit_size_score",
     "MetricsTracker",
     "MapVideoRenderer",
+    "compute_taylor_opacity_sensitivity",
+    "save_surrogate_snapshot",
+    "load_surrogate_snapshots",
+    "train_and_analyze_surrogates",
+    "save_surrogate_analysis_artifacts",
+    "CONTEXT_FEATURE_NAMES",
+    "ALL_TRANSFORMER_FEATURES",
+    "FTTransformerPruner",
+    "DistilledPruningMLP",
+    "compute_context_feature_vector",
+    "load_contextual_snapshots",
+    "train_and_analyze_transformer_and_mlp",
+    "save_transformer_analysis_artifacts",
+    "save_distilled_mlp",
+    "load_distilled_mlp",
 ]

@@ -300,8 +300,10 @@ if __name__ == "__main__":
     parser.add_argument("--disable-memory-management", action="store_true",
                         help="Disable all memory management and pruning features to run unbounded into OOM")
     parser.add_argument("--memory-management", type=str, default=None,
-                        choices=["none", "upstream", "custom"],
-                        help="Memory management mode: 'none' (disabled/OOM), 'upstream', or 'custom' (bitwise controller)")
+                        choices=["none", "upstream", "custom", "mlp"],
+                        help="Memory management mode: 'none' (disabled/OOM), 'upstream', 'custom' (bitwise controller), or 'mlp' (distilled 2-layer MLP)")
+    parser.add_argument("--mlp-model-path", type=str, default=None,
+                        help="Path to distilled 2-layer MLP checkpoint for --memory-management mlp")
     parser.add_argument("--vram-limit-gb", type=float, default=None,
                         help="VRAM maximum budget in GB for the bitwise memory controller")
 
@@ -320,13 +322,16 @@ if __name__ == "__main__":
         config["MemoryManagement"]["mode"] = "none"
         args.no_memory_limits = True
         Log(">>> MEMORY MANAGEMENT DISABLED: All pruning bypassed, system running unbounded towards OOM <<<")
-    elif args.memory_management == "custom" or args.vram_limit_gb is not None:
-        config.setdefault("MemoryManagement", {})["mode"] = "custom"
+    elif args.memory_management in ("custom", "mlp") or args.vram_limit_gb is not None:
+        selected_mode = args.memory_management if args.memory_management in ("custom", "mlp") else "custom"
+        config.setdefault("MemoryManagement", {})["mode"] = selected_mode
         config["use_custom_memory_controller"] = True
+        if args.mlp_model_path:
+            config["MemoryManagement"]["mlp_model_path"] = args.mlp_model_path
         if args.vram_limit_gb is not None:
             config["MemoryManagement"]["vram_limit_gb"] = args.vram_limit_gb
             config["vram_limit_gb"] = args.vram_limit_gb
-            Log(f">>> CUSTOM BITWISE MEMORY CONTROLLER ACTIVE: VRAM limit = {args.vram_limit_gb} GB <<<")
+            Log(f">>> BITWISE MEMORY CONTROLLER ACTIVE ({selected_mode.upper()}): VRAM limit = {args.vram_limit_gb} GB <<<")
     elif args.memory_management == "upstream":
         config.setdefault("MemoryManagement", {})["mode"] = "upstream"
     random.seed(args.seed)
