@@ -121,23 +121,55 @@ class BackEnd(mp.Process):
             or self.config.get("vram_limit_gb")
         )
         map_limit_mb = mm_cfg.get("map_limit_mb") or self.config.get("map_limit_mb")
+        map_limit_scale = mm_cfg.get("map_limit_scale")
+        if map_limit_scale is None:
+            map_limit_scale = self.config.get("map_limit_scale")
+        min_map_limit_mbits = mm_cfg.get("min_map_limit_mbits")
+        if min_map_limit_mbits is None:
+            min_map_limit_mbits = self.config.get("min_map_limit_mbits")
+        base_overhead_mb = mm_cfg.get("base_overhead_mb")
+        if base_overhead_mb is None:
+            base_overhead_mb = self.config.get("base_overhead_mb")
+        map_low_watermark = mm_cfg.get("map_low_watermark_fraction")
+        if map_low_watermark is None:
+            map_low_watermark = self.config.get("map_low_watermark_fraction")
+        self.custom_min_opacity = float(mm_cfg.get("min_opacity_threshold", 0.1))
+        self.custom_densify_min_opacity = float(mm_cfg.get("densify_min_opacity", 0.04))
+        self.custom_min_opacity_age_frames = int(mm_cfg.get("min_opacity_age_frames", 50))
+
         if self.use_custom_mm and not self.disable_memory_management and (vram_limit_gb is not None or map_limit_mb is not None):
             repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
             if repo_root not in sys.path:
                 sys.path.insert(0, repo_root)
-            from system.common import BitwiseMemoryController, MultiHeuristicPruner, load_distilled_mlp
-            default_headroom = 0.08
+            from system.common import (
+                BitwiseMemoryController,
+                MultiHeuristicPruner,
+                load_distilled_mlp,
+                DEFAULT_MAP_LIMIT_SCALE,
+                DEFAULT_MIN_MAP_LIMIT_MBITS,
+                DEFAULT_BASE_VRAM_OVERHEAD_MB,
+                DEFAULT_MAP_LOW_WATERMARK_FRACTION,
+            )
+            default_headroom = 0.22
+            eff_scale = DEFAULT_MAP_LIMIT_SCALE if map_limit_scale is None else float(map_limit_scale)
+            eff_min_mbits = DEFAULT_MIN_MAP_LIMIT_MBITS if min_map_limit_mbits is None else float(min_map_limit_mbits)
+            eff_overhead_mb = DEFAULT_BASE_VRAM_OVERHEAD_MB if base_overhead_mb is None else float(base_overhead_mb)
+            eff_low_wm = DEFAULT_MAP_LOW_WATERMARK_FRACTION if map_low_watermark is None else float(map_low_watermark)
             self.bitwise_controller = BitwiseMemoryController(
                 vram_limit_gb=float(vram_limit_gb) if vram_limit_gb is not None else None,
                 map_limit_mb=float(map_limit_mb) if map_limit_mb is not None else None,
+                map_limit_scale=eff_scale,
+                min_map_limit_mbits=eff_min_mbits,
+                base_overhead_mb=eff_overhead_mb,
+                map_low_watermark_fraction=eff_low_wm,
                 budget_mode=mm_cfg.get("budget_mode", "auto"),
                 headroom_fraction=mm_cfg.get("headroom_fraction", default_headroom),
                 min_map_survivors=mm_cfg.get("min_map_survivors", 2000),
             )
             weights = mm_cfg.get("heuristic_weights", {
-                "opacity": 0.146798, "visibility": 0.104118, "voxel_grid": 0.104419,
-                "volume_based": 0.209321, "tracking_history": 0.435344, "det_random": 0.0,
-                "gaussian_size": 0.0,
+                "opacity": 0.041683, "visibility": 0.094368, "voxel_grid": 0.038588,
+                "volume_based": 0.117839, "tracking_history": 0.563273, "det_random": 0.000747,
+                "gaussian_size": 0.143501,
             })
             mlp_model = None
             if mm_mode == "mlp":
@@ -362,10 +394,19 @@ class BackEnd(mp.Process):
         n = int(self.gaussians.get_xyz.shape[0]) if (self.gaussians is not None and self.gaussians.get_xyz is not None) else 0
         mem_fullness = 0.5
         if status is not None:
-            if getattr(status, "budget_mode", "vram") == "map" and getattr(status, "map_max_limit_bytes", 0) > 0:
-                mem_fullness = float(status.predicted_map_bytes) / float(status.map_max_limit_bytes)
+            mode = getattr(
+                status,
+                "budget_mode",
+                getattr(self.bitwise_controller, "budget_mode", "vram") if self.bitwise_controller is not None else "vram",
+            )
+            map_lim = float(getattr(status, "map_max_limit_bytes", 0) or getattr(status, "effective_limit_bytes", 0))
+            if mode == "map" and map_lim > 0:
+                mem_fullness = float(status.predicted_map_bytes) / map_lim
             elif getattr(status, "vram_max_limit_bytes", 0) > 0:
-                used = max(float(status.current_vram_bytes), float(status.predicted_map_bytes))
+                used = max(
+                    float(status.current_vram_bytes),
+                    float(getattr(status, "predicted_vram_bytes", status.predicted_map_bytes)),
+                )
                 mem_fullness = used / float(status.vram_max_limit_bytes)
         mem_fullness = min(1.5, max(0.0, float(mem_fullness)))
         map_size_norm = min(1.5, max(0.0, math.log1p(max(0, n)) / math.log1p(250_000.0)))
@@ -376,6 +417,172 @@ class BackEnd(mp.Process):
             "trajectory_progress": traj_progress,
         }
 
+    def _prune_stale_low_opacity(self, frame_idx: int) -> None:
+        """Periodically removes aged low-opacity floaters before the budget cliff so FPS stays high."""
+        if (
+            self.disable_memory_management
+            or not self.use_custom_mm
+            or self.multi_heuristic_pruner is None
+            or self.gaussians is None
+            or self.gaussians.get_xyz is None
+            or self.gaussians.get_xyz.shape[0] <= 1
+        ):
+            return
+        min_op_th = float(getattr(self, "custom_min_opacity", 0.1))
+        min_age = int(getattr(self, "custom_min_opacity_age_frames", 50))
+        if min_op_th <= 0.0 or min_age < 0:
+            return
+        meta = getattr(self.gaussians, "metadata", None)
+        created = getattr(meta, "row_created_frame", None) if meta is not None else None
+        if created is None or created.numel() != self.gaussians.get_xyz.shape[0]:
+            return
+        op_mask = self.multi_heuristic_pruner.compute_min_opacity_mask(self.gaussians, min_opacity=min_op_th)
+        if not op_mask.any():
+            return
+        age_ok = (int(frame_idx) - created) >= min_age
+        prune_mask = op_mask & age_ok.to(op_mask.device)
+        n_total = int(self.gaussians.get_xyz.shape[0])
+        if int(prune_mask.sum().item()) >= n_total:
+            prune_mask[torch.argmax(self.gaussians.get_opacity.reshape(-1))] = False
+        if prune_mask.any():
+            before = n_total
+            self.gaussians.prune_points(prune_mask)
+            keep = ~prune_mask
+            self.occ_aware_visibility = {
+                k: v[keep] for k, v in self.occ_aware_visibility.items() if len(v) == len(keep)
+            }
+            self.record_telemetry(
+                "custom_stale_opacity_prune",
+                count_before=before,
+                count_after=int(self.gaussians.get_xyz.shape[0]),
+            )
+            self.save_pruning_summary()
+
+    def _enforce_bitwise_vram_budget(
+        self,
+        frame_idx: int,
+        incoming_count: int = 0,
+        reason: str = "post_map_threshold",
+        log_prefix: str = "[BitwiseController Post-Map]",
+    ) -> None:
+        """Runs BitwiseMemoryController check + <min_opacity pre-filter + multi-heuristic/MLP pruning."""
+        if (
+            self.disable_memory_management
+            or self.bitwise_controller is None
+            or self.multi_heuristic_pruner is None
+            or self.gaussians is None
+            or self.gaussians.get_xyz is None
+            or self.gaussians.get_xyz.shape[0] == 0
+        ):
+            return
+
+        status = self.bitwise_controller.check_keyframe(
+            self.gaussians,
+            incoming_gaussians_count=incoming_count,
+            current_gaussian_count=self.gaussians.get_xyz.shape[0],
+        )
+        if not (status.should_prune and status.required_prune_count > 0):
+            return
+
+        t_policy_start = time.perf_counter()
+
+        # Phase 1: When the map crosses the threshold, automatically prune Gaussians
+        # with opacity < custom_min_opacity (0.1) BEFORE passing data to the models.
+        min_opacity_th = float(getattr(self, "custom_min_opacity", 0.1))
+        if min_opacity_th > 0.0:
+            op_mask = self.multi_heuristic_pruner.compute_min_opacity_mask(
+                self.gaussians, min_opacity=min_opacity_th
+            )
+            op_pruned = int(op_mask.sum().item())
+            if op_pruned > 0:
+                count_before_op = int(self.gaussians.get_xyz.shape[0])
+                self.gaussians.prune_points(op_mask)
+                keep_op = ~op_mask
+                self.occ_aware_visibility = {
+                    k: v[keep_op] for k, v in self.occ_aware_visibility.items() if len(v) == len(keep_op)
+                }
+                count_after_op = int(self.gaussians.get_xyz.shape[0])
+                self.record_telemetry(
+                    "custom_min_opacity_prune",
+                    count_before=count_before_op,
+                    count_after=count_after_op,
+                    policy_wall_ms=(time.perf_counter() - t_policy_start) * 1000.0,
+                )
+                # Phase 2: Re-measure map bit/byte size after min-opacity pruning.
+                status = self.bitwise_controller.check_keyframe(
+                    self.gaussians,
+                    incoming_gaussians_count=incoming_count,
+                    current_gaussian_count=count_after_op,
+                )
+                print(
+                    f"{log_prefix} Frame {frame_idx}: auto-pruned {op_pruned} Gaussians "
+                    f"(opacity < {min_opacity_th:.2f}) before scoring; remaining {count_after_op} "
+                    f"({status.map_gaussian_bytes * 8 / 1e6:.2f} Mbits).",
+                    flush=True,
+                )
+            del op_mask
+
+        # Phase 3: Only pass surviving Gaussians to linear/MLP models if still over budget.
+        if status.should_prune and status.required_prune_count > 0:
+            if incoming_count > 0:
+                print(
+                    f"{log_prefix} Frame {frame_idx}: map ({status.map_gaussian_bytes / 1024**2:.2f} MB) + "
+                    f"incoming ({status.incoming_bytes / 1024**2:.2f} MB) = "
+                    f"{status.predicted_map_bytes / 1024**2:.2f} MB (VRAM {status.current_vram_bytes / 1024**2:.1f} MB). "
+                    f"Pruning {status.required_prune_count} weak Gaussians until within limit...",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"{log_prefix} map ({status.map_gaussian_bytes / 1024**2:.2f} MB) "
+                    f"/ VRAM ({status.current_vram_bytes / 1024**2:.1f} MB) > limit. "
+                    f"Pruning {status.required_prune_count} weak Gaussians until within limit...",
+                    flush=True,
+                )
+
+            count_before_model = int(self.gaussians.get_xyz.shape[0])
+            scores = self.multi_heuristic_pruner.compute_all_scores(
+                self.gaussians, current_frame=frame_idx, scene_radius=self.cameras_extent
+            )
+            if self.surrogate_snapshot_enabled:
+                self.log_surrogate_snapshot(
+                    frame_idx, reason=reason, precomputed_scores=scores
+                )
+            ctx = self._build_pruner_context(frame_idx, status)
+            composite = self.multi_heuristic_pruner.compute_composite_score(scores, context_features=ctx)
+            min_keep = (
+                self.bitwise_controller.min_map_survivors
+                if (
+                    self.bitwise_controller.budget_mode != "map"
+                    and self.gaussians.get_xyz.shape[0] > self.bitwise_controller.min_map_survivors
+                )
+                else 100
+            )
+            prune_mask = self.multi_heuristic_pruner.select_gaussians_to_prune(
+                composite, status.required_prune_count, min_survivors=min_keep
+            )
+            if prune_mask.any():
+                self.gaussians.prune_points(prune_mask)
+                keep = ~prune_mask
+                self.occ_aware_visibility = {
+                    k: v[keep] for k, v in self.occ_aware_visibility.items() if len(v) == len(keep)
+                }
+                count_after_model = int(self.gaussians.get_xyz.shape[0])
+                self.record_telemetry(
+                    "custom_memory_prune",
+                    count_before=count_before_model,
+                    count_after=count_after_model,
+                    policy_wall_ms=(time.perf_counter() - t_policy_start) * 1000.0,
+                )
+            del scores, composite, prune_mask
+
+        if torch.cuda.is_available():
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+            torch.cuda.empty_cache()
+        self.save_pruning_summary()
+        print(f"{log_prefix} Pruned. Remaining: {self.gaussians.get_xyz.shape[0]} Gaussians.", flush=True)
+
     def add_next_kf(self, frame_idx, viewpoint, init=False, scale=2.0, depth_map=None):
         if not self.disable_memory_management and self.bitwise_controller is not None and not init:
             incoming_count = 3000
@@ -385,49 +592,12 @@ class BackEnd(mp.Process):
                     incoming_count = max(500, int((depth_map > 0).sum() // ds))
                 except Exception:
                     pass
-            status = self.bitwise_controller.check_keyframe(
-                self.gaussians,
-                incoming_gaussians_count=incoming_count,
-                current_gaussian_count=self.gaussians.get_xyz.shape[0]
+            self._enforce_bitwise_vram_budget(
+                frame_idx,
+                incoming_count=incoming_count,
+                reason="threshold_pre_prune",
+                log_prefix="[BitwiseController]",
             )
-            if status.should_prune and status.required_prune_count > 0:
-                print(
-                    f"[BitwiseController] Frame {frame_idx}: map ({status.map_gaussian_bytes / 1024**2:.2f} MB) + "
-                    f"incoming ({status.incoming_bytes / 1024**2:.2f} MB) = "
-                    f"{status.predicted_map_bytes / 1024**2:.2f} MB (VRAM {status.current_vram_bytes / 1024**2:.1f} MB). "
-                    f"Pruning {status.required_prune_count} weak Gaussians until within limit...",
-                    flush=True,
-                )
-                scores = self.multi_heuristic_pruner.compute_all_scores(
-                    self.gaussians, current_frame=frame_idx, scene_radius=self.cameras_extent
-                )
-                if self.surrogate_snapshot_enabled:
-                    self.log_surrogate_snapshot(
-                        frame_idx, reason="threshold_pre_prune", precomputed_scores=scores
-                    )
-                ctx = self._build_pruner_context(frame_idx, status)
-                composite = self.multi_heuristic_pruner.compute_composite_score(scores, context_features=ctx)
-                min_keep = (
-                    self.bitwise_controller.min_map_survivors
-                    if (
-                        self.bitwise_controller.budget_mode != "map"
-                        and self.gaussians.get_xyz.shape[0] > self.bitwise_controller.min_map_survivors
-                    )
-                    else 100
-                )
-                prune_mask = self.multi_heuristic_pruner.select_gaussians_to_prune(
-                    composite, status.required_prune_count, min_survivors=min_keep
-                )
-                if prune_mask.any():
-                    self.gaussians.prune_points(prune_mask)
-                    keep = ~prune_mask
-                    self.occ_aware_visibility = {
-                        k: v[keep] for k, v in self.occ_aware_visibility.items() if len(v) == len(keep)
-                    }
-                del scores, composite, prune_mask
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                self.save_pruning_summary()
 
         before = self.gaussians.get_xyz.shape[0]
         self.gaussians.current_frame = frame_idx
@@ -911,9 +1081,18 @@ class BackEnd(mp.Process):
                 )
                 if update_gaussian:
                     before = self.gaussians.get_xyz.shape[0]
+                    # Under custom/mlp modes, use a conservative maintenance floor (default 0.04 vs upstream 0.7)
+                    # so dead floaters do not bloat rasterizer passes below budget, while leaving substantive
+                    # retention decisions to age-gated cleanup and BitwiseMemoryController.
+                    custom_floor = max(float(self.init_gaussian_th), float(getattr(self, "custom_densify_min_opacity", 0.04)))
+                    prune_th = (
+                        min(float(self.gaussian_th), custom_floor)
+                        if (self.use_custom_mm and not self.disable_memory_management)
+                        else self.gaussian_th
+                    )
                     self.gaussians.densify_and_prune(
                         self.opt_params.densify_grad_threshold,
-                        self.gaussian_th,
+                        prune_th,
                         self.gaussian_extent,
                         self.size_threshold,
                     )
@@ -935,10 +1114,10 @@ class BackEnd(mp.Process):
                         for k in list(self.occ_aware_visibility.keys()):
                             self.occ_aware_visibility[k] = self.occ_aware_visibility[k][:after]
 
-                ## Opacity reset
+                ## Opacity reset (upstream maintenance; skipped under custom/mlp so controller governs eviction)
                 if (self.iteration_count % self.gaussian_reset) == 0 and (
                     not update_gaussian
-                ) and not self.disable_memory_management:
+                ) and not self.disable_memory_management and not self.use_custom_mm:
                     Log("Resetting the opacity of non-visible Gaussians")
                     self.gaussians.reset_opacity_nonvisible(visibility_filter_acm)
                     gaussian_split = True
@@ -994,14 +1173,24 @@ class BackEnd(mp.Process):
         Log("Map refinement done")
 
     def push_to_frontend(self, tag=None):
+        if tag is None:
+            tag = "sync_backend"
+        if (
+            self.use_custom_mm
+            and not self.disable_memory_management
+            and tag == "sync_backend"
+            and not self.frontend_queue.empty()
+        ):
+            # FrontEnd already has an unread backend snapshot queued; avoid piling up CUDA IPC handles.
+            self.last_sent = 0
+            return
+
         self.record_telemetry("sync_begin")
         self.last_sent = 0
         keyframes = []
         for kf_idx in self.current_window:
             kf = self.viewpoints[kf_idx]
             keyframes.append((kf_idx, kf.R.clone(), kf.T.clone()))
-        if tag is None:
-            tag = "sync_backend"
 
         # Bound backend callbacks must not enter a frontend snapshot: deepcopy
         # would recursively capture the process, queues and authentication key.
@@ -1009,11 +1198,26 @@ class BackEnd(mp.Process):
         admission_callback = self.gaussians.candidate_admission_callback
         self.gaussians.densify_admission_callback = None
         self.gaussians.candidate_admission_callback = None
+
+        # Under custom memory management, strip training-only Adam moments and gradient accumulators
+        # from the FrontEnd rendering snapshot so CUDA IPC clones 1x params instead of 3x+ state.
+        saved_opt = self.gaussians.optimizer
+        saved_grad_accum = self.gaussians.xyz_gradient_accum
+        saved_denom = self.gaussians.denom
+        if self.use_custom_mm and not self.disable_memory_management:
+            if torch.cuda.is_available() and hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+            self.gaussians.optimizer = None
+            self.gaussians.xyz_gradient_accum = None
+            self.gaussians.denom = None
         try:
             snapshot = clone_obj(self.gaussians)
         finally:
             self.gaussians.densify_admission_callback = densify_callback
             self.gaussians.candidate_admission_callback = admission_callback
+            self.gaussians.optimizer = saved_opt
+            self.gaussians.xyz_gradient_accum = saved_grad_accum
+            self.gaussians.denom = saved_denom
         msg = [tag, snapshot, self.occ_aware_visibility, keyframes]
         self.frontend_queue.put(msg)
         self.record_telemetry("sync_enqueued")
@@ -1066,7 +1270,15 @@ class BackEnd(mp.Process):
                     self.map(self.current_window)
                     if self.last_sent >= 10:
                         self.map(self.current_window, prune=True, iters=10)
+                        if self.use_custom_mm and not self.disable_memory_management:
+                            self._enforce_bitwise_vram_budget(
+                                self.frame_idx if self.frame_idx is not None else 0,
+                                incoming_count=0,
+                                reason="idle_map_threshold",
+                                log_prefix="[BitwiseController Idle]",
+                            )
                         self.push_to_frontend()
+                    continue
                 else:
                     data = self.backend_queue.get()
                 if data[0] == "stop":
@@ -1218,49 +1430,13 @@ class BackEnd(mp.Process):
                     
                     if not self.disable_memory_management:
                         if self.bitwise_controller is not None and self.multi_heuristic_pruner is not None:
-                            status = self.bitwise_controller.check_keyframe(
-                                self.gaussians,
-                                incoming_gaussians_count=0,
-                                current_gaussian_count=self.gaussians.get_xyz.shape[0]
+                            self._prune_stale_low_opacity(cur_frame_idx)
+                            self._enforce_bitwise_vram_budget(
+                                cur_frame_idx,
+                                incoming_count=0,
+                                reason="post_map_threshold",
+                                log_prefix="[BitwiseController Post-Map]",
                             )
-                            if status.should_prune and status.required_prune_count > 0:
-                                print(
-                                    f"[BitwiseController Post-Map] map ({status.map_gaussian_bytes / 1024**2:.2f} MB) "
-                                    f"/ VRAM ({status.current_vram_bytes / 1024**2:.1f} MB) > limit. "
-                                    f"Pruning {status.required_prune_count} weak Gaussians until within limit...",
-                                    flush=True,
-                                )
-                                scores = self.multi_heuristic_pruner.compute_all_scores(
-                                    self.gaussians, current_frame=cur_frame_idx, scene_radius=self.cameras_extent
-                                )
-                                if self.surrogate_snapshot_enabled:
-                                    self.log_surrogate_snapshot(
-                                        cur_frame_idx, reason="post_map_threshold", precomputed_scores=scores
-                                    )
-                                ctx = self._build_pruner_context(cur_frame_idx, status)
-                                composite = self.multi_heuristic_pruner.compute_composite_score(scores, context_features=ctx)
-                                min_keep = (
-                                    self.bitwise_controller.min_map_survivors
-                                    if (
-                                        self.bitwise_controller.budget_mode != "map"
-                                        and self.gaussians.get_xyz.shape[0] > self.bitwise_controller.min_map_survivors
-                                    )
-                                    else 100
-                                )
-                                prune_mask = self.multi_heuristic_pruner.select_gaussians_to_prune(
-                                    composite, status.required_prune_count, min_survivors=min_keep
-                                )
-                                if prune_mask.any():
-                                    self.gaussians.prune_points(prune_mask)
-                                    keep = ~prune_mask
-                                    self.occ_aware_visibility = {
-                                        k: v[keep] for k, v in self.occ_aware_visibility.items() if len(v) == len(keep)
-                                    }
-                                del scores, composite, prune_mask
-                                if torch.cuda.is_available():
-                                    torch.cuda.empty_cache()
-                                self.save_pruning_summary()
-                                print(f"[BitwiseController Post-Map] Pruned. Remaining: {self.gaussians.get_xyz.shape[0]} Gaussians.", flush=True)
                         else:
                             limit_gb = self.retention_config.get("memory_limit_gb", None)
                             if limit_gb is not None and torch.cuda.is_available():

@@ -1,6 +1,14 @@
 """Common memory management, pruning, and evaluation utilities for 3DGS SLAM."""
 
-from .bitwise_controller import BitwiseMemoryController, MemoryControllerStatus
+from .bitwise_controller import (
+    BitwiseMemoryController,
+    MemoryControllerStatus,
+    DEFAULT_MAP_LIMIT_SCALE,
+    DEFAULT_MIN_MAP_LIMIT_MBITS,
+    DEFAULT_BASE_VRAM_OVERHEAD_MB,
+    DEFAULT_MAP_LOW_WATERMARK_FRACTION,
+    compute_scaled_map_limit_mb,
+)
 from .multi_heuristic_pruner import (
     MultiHeuristicPruner,
     HeuristicWeightNN,
@@ -38,6 +46,11 @@ from .transformer_pruner import (
 __all__ = [
     "BitwiseMemoryController",
     "MemoryControllerStatus",
+    "DEFAULT_MAP_LIMIT_SCALE",
+    "DEFAULT_MIN_MAP_LIMIT_MBITS",
+    "DEFAULT_BASE_VRAM_OVERHEAD_MB",
+    "DEFAULT_MAP_LOW_WATERMARK_FRACTION",
+    "compute_scaled_map_limit_mb",
     "MultiHeuristicPruner",
     "HeuristicWeightNN",
     "compute_opacity_score",

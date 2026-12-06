@@ -39,6 +39,7 @@ class FrontEnd(mp.Process):
         self.requested_init = False
         self.requested_keyframe = 0
         self.use_every_n_frames = 1
+        self._cleaned_kf_indices = set()
 
         self.gaussians = None
         self.cameras = dict()
@@ -166,6 +167,7 @@ class FrontEnd(mp.Process):
     def initialize(self, cur_frame_idx, viewpoint):
         self.initialized = not self.monocular
         self.kf_indices = []
+        self._cleaned_kf_indices.clear()
         self.iteration_count = 0
         self.occ_aware_visibility = {}
         self.current_window = []
@@ -389,6 +391,22 @@ class FrontEnd(mp.Process):
 
         for kf_id, kf_R, kf_T in keyframes:
             self.cameras[kf_id].update_RT(kf_R.clone(), kf_T.clone())
+
+    def _cleanup_acknowledged_keyframes(self):
+        """Frees dead RGB/grad_mask CUDA tensors on keyframes already received by BackEnd."""
+        if not self.config.get("use_custom_memory_controller", False):
+            return
+        cleaned_any = False
+        for kf_id in self.kf_indices:
+            if kf_id in self._cleaned_kf_indices:
+                continue
+            cam = self.cameras.get(kf_id)
+            if cam is not None:
+                cam.clean()
+                self._cleaned_kf_indices.add(kf_id)
+                cleaned_any = True
+        if cleaned_any and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def cleanup(self, cur_frame_idx):
         self.cameras[cur_frame_idx].clean()
@@ -632,12 +650,18 @@ class FrontEnd(mp.Process):
                 elif data[0] == "keyframe":
                     self.sync_backend(data)
                     self.requested_keyframe -= 1
+                    self._cleanup_acknowledged_keyframes()
 
                 elif data[0] == "init":
                     self.sync_backend(data)
                     self.requested_init = False
+                    self._cleanup_acknowledged_keyframes()
 
                 elif data[0] == "stop":
                     Log("Frontend Stopped.")
                     break
+                if self.config.get("use_custom_memory_controller", False):
+                    del data
+                    if cur_frame_idx % 5 == 0 and hasattr(torch.cuda, "ipc_collect"):
+                        torch.cuda.ipc_collect()
         telemetry.close()

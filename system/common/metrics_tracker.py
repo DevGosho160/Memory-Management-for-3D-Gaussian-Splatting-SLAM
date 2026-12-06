@@ -34,6 +34,7 @@ class MetricsTracker:
         self.ram_rss_mb = []
         self.gaussian_counts = []
         self.fps_per_frame = []
+        self.fps_records = []
         self.frame_durations_s = []
 
         # Evaluation metrics
@@ -151,7 +152,10 @@ class MetricsTracker:
         """Calculates final aggregated metrics for the run."""
         total_time = time.time() - self.start_time
         num_frames = len(self.frame_indices)
-        mean_fps = (num_frames / total_time) if total_time > 0 else 0.0
+        if self.fps_records:
+            mean_fps = float(np.mean(self.fps_records))
+        else:
+            mean_fps = (num_frames / total_time) if total_time > 0 else 0.0
 
         peak_vram_mb = max(self.vram_allocated_mb) if self.vram_allocated_mb else 0.0
         peak_vram_reserved_mb = max(self.vram_reserved_mb) if self.vram_reserved_mb else 0.0

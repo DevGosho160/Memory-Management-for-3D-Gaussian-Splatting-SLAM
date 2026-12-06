@@ -16,6 +16,39 @@ except ImportError:
     psutil = None
 
 
+DEFAULT_MAP_LIMIT_SCALE = 0.1
+DEFAULT_MIN_MAP_LIMIT_MBITS = 150.0
+DEFAULT_BASE_VRAM_OVERHEAD_MB = 200.0
+DEFAULT_MAP_LOW_WATERMARK_FRACTION = 0.85
+
+
+def compute_scaled_map_limit_mb(
+    vram_limit_gb: Optional[float],
+    map_limit_scale: Optional[float] = DEFAULT_MAP_LIMIT_SCALE,
+    min_map_limit_mbits: float = DEFAULT_MIN_MAP_LIMIT_MBITS,
+    explicit_map_limit_mb: Optional[float] = None,
+    base_overhead_mb: float = DEFAULT_BASE_VRAM_OVERHEAD_MB,
+) -> Optional[float]:
+    """Derives a Gaussian map memory cap in MiB from available VRAM above runtime overhead.
+
+    Uses ``max(map_limit_scale * max(0, vram_limit_mb - base_overhead_mb), min_map_mb)``
+    where ``min_map_mb`` converts ``min_map_limit_mbits`` megabits (10^6 bits) to
+    MiB (1024^2 bytes) so reported ``Final Map (Mbits)`` respects the floor.
+    Explicit overrides always take precedence.
+    """
+    if explicit_map_limit_mb is not None:
+        return float(explicit_map_limit_mb)
+    if vram_limit_gb is None or float(vram_limit_gb) <= 0:
+        return None
+    if map_limit_scale is None or float(map_limit_scale) <= 0:
+        return None
+    vram_mb = float(vram_limit_gb) * 1024.0
+    available_vram_mb = max(0.0, vram_mb - max(0.0, float(base_overhead_mb)))
+    scaled_mb = float(map_limit_scale) * available_vram_mb
+    min_mb = (float(min_map_limit_mbits) * 1_000_000.0) / (8.0 * (1024.0 ** 2))
+    return max(scaled_mb, min_mb)
+
+
 @dataclass
 class MemoryControllerStatus:
     should_prune: bool
@@ -31,6 +64,8 @@ class MemoryControllerStatus:
     required_prune_count: int
     bytes_per_gaussian: int
     utilization_fraction: float
+    budget_mode: str = "vram"
+    map_max_limit_bytes: int = 0
 
 
 class BitwiseMemoryController:
@@ -42,8 +77,12 @@ class BitwiseMemoryController:
         vram_limit_gb: Optional[float] = None,
         map_limit_bytes: Optional[int] = None,
         map_limit_mb: Optional[float] = None,
+        map_limit_scale: Optional[float] = None,
+        min_map_limit_mbits: float = DEFAULT_MIN_MAP_LIMIT_MBITS,
+        base_overhead_mb: float = DEFAULT_BASE_VRAM_OVERHEAD_MB,
+        map_low_watermark_fraction: Optional[float] = None,
         budget_mode: str = "auto",
-        headroom_fraction: float = 0.08,
+        headroom_fraction: float = 0.22,
         default_bytes_per_gaussian: int = 240,
         min_map_survivors: int = 2000,
         device: Optional[torch.device] = None,
@@ -52,14 +91,26 @@ class BitwiseMemoryController:
         Args:
             vram_limit_bytes: Max total VRAM limit in bytes.
             vram_limit_gb: Max total VRAM limit in GB (takes precedence over vram_limit_bytes).
-            map_limit_bytes: Max Gaussian map (+ incoming batch) size in bytes.
-            map_limit_mb: Max Gaussian map (+ incoming batch) size in MB.
+            map_limit_bytes: Max Gaussian map (+ incoming batch) high-watermark limit in bytes.
+            map_limit_mb: Max Gaussian map (+ incoming batch) high-watermark limit in MB.
+            map_limit_scale: Optional fraction of net VRAM above ``base_overhead_mb`` used to
+                derive ``map_limit_mb`` via ``max(scale * max(0, vram_mb - overhead_mb), min_mbits)``.
+            min_map_limit_mbits: Minimum floor in megabits (default 150 Mbits) when scaling
+                ``map_limit_mb`` from ``vram_limit_*``.
+            base_overhead_mb: Fixed runtime CUDA/renderer/context overhead subtracted before
+                scaling the map budget from total VRAM (default 200 MB).
+            map_low_watermark_fraction: Hysteresis target fraction in ``(0, 1]`` when a map
+                limit triggers (e.g., ``0.85`` triggers at 100% and prunes to 85%). Defaults
+                to ``0.85`` when derived via ``map_limit_scale``, or ``1.0`` when omitted for
+                exact fixed-cap callers.
             budget_mode:
-                * "map"  : Triggers strictly when (map_gaussian_size + incoming_gaussian_size) > limit
-                           and prunes weak Gaussians until within limit.
+                * "map"  : Triggers when (map_gaussian_size + incoming_gaussian_size) > high watermark
+                           (plus headroom-guarded VRAM safety check when vram_limit is also configured)
+                           and prunes down to low watermark.
                 * "vram" : Bounds process VRAM while subtracting non-map runtime overhead so
                            (map_gaussian_size + incoming_gaussian_size) respects available map headroom.
-                * "auto" : Uses "map" if map_limit_* is provided, otherwise "vram".
+                * "auto" : Uses "map" if map_limit_* is provided (or derived via map_limit_scale),
+                           otherwise "vram".
             headroom_fraction: Fraction of VRAM limit reserved for working transient allocations in "vram" mode.
             default_bytes_per_gaussian: Initial fallback estimate of bytes per Gaussian.
             min_map_survivors: Safety floor in "vram" mode preventing map collapse from fixed CUDA overhead.
@@ -79,11 +130,38 @@ class BitwiseMemoryController:
         else:
             self.map_limit_bytes = None
 
+        derived_from_scale = False
+        if (
+            self.map_limit_bytes is None
+            and self.vram_limit_bytes is not None
+            and map_limit_scale is not None
+            and float(map_limit_scale) > 0
+            and str(budget_mode).lower() != "vram"
+        ):
+            scaled_mb = compute_scaled_map_limit_mb(
+                float(self.vram_limit_bytes) / (1024 ** 3),
+                map_limit_scale=map_limit_scale,
+                min_map_limit_mbits=min_map_limit_mbits,
+                base_overhead_mb=base_overhead_mb,
+            )
+            if scaled_mb is not None:
+                self.map_limit_bytes = int(round(scaled_mb * (1024 ** 2)))
+                derived_from_scale = True
+
         if budget_mode == "auto":
             self.budget_mode = "map" if self.map_limit_bytes is not None else "vram"
         else:
             self.budget_mode = str(budget_mode).lower()
 
+        if map_low_watermark_fraction is None:
+            low_wm = DEFAULT_MAP_LOW_WATERMARK_FRACTION if derived_from_scale else 1.0
+        else:
+            low_wm = float(map_low_watermark_fraction)
+        self.map_low_watermark_fraction = min(1.0, max(0.05, low_wm))
+
+        self.map_limit_scale = float(map_limit_scale) if map_limit_scale is not None else None
+        self.min_map_limit_mbits = float(min_map_limit_mbits)
+        self.base_overhead_mb = float(base_overhead_mb)
         self.headroom_fraction = float(headroom_fraction)
         self.default_bytes_per_gaussian = int(default_bytes_per_gaussian)
         self.min_map_survivors = int(min_map_survivors)
@@ -106,12 +184,12 @@ class BitwiseMemoryController:
         return max(0, int(current_gaussian_count) * int(bytes_per_gaussian))
 
     def get_current_vram_bytes(self) -> int:
-        """Returns current allocated VRAM in bytes (or process RSS RAM if CPU/CUDA unavailable)."""
+        """Returns max(allocated, reserved) VRAM in bytes (or process RSS RAM if CPU/CUDA unavailable)."""
         if torch.cuda.is_available() and self.device.type == "cuda":
             allocated = torch.cuda.memory_allocated(self.device)
             reserved = torch.cuda.memory_reserved(self.device)
-            # Use allocated memory as primary measure, tracking maximum
-            current = allocated
+            # Allocator limits cap reserved pages (including fragmentation), so track the max.
+            current = max(allocated, reserved)
             self.peak_vram_bytes = max(self.peak_vram_bytes, reserved, allocated)
             return current
         else:
@@ -168,6 +246,38 @@ class BitwiseMemoryController:
 
         return self.default_bytes_per_gaussian
 
+    def _compute_vram_excess_with_reclaim(
+        self,
+        current_vram: int,
+        map_bytes: int,
+        incoming_bytes: int,
+        predicted_map_bytes: int,
+    ) -> Tuple[int, int, int, int]:
+        """Evaluates headroom-guarded VRAM excess and reclaims CUDA IPC/cache once if needed."""
+        dynamic_incoming_headroom = int(incoming_bytes * 1.35)
+        static_headroom = int(self.vram_limit_bytes * self.headroom_fraction)
+        effective_headroom_bytes = max(static_headroom, dynamic_incoming_headroom)
+        effective_vram_limit = max(0, self.vram_limit_bytes - effective_headroom_bytes)
+
+        def _compute_excess(vram_bytes: int) -> Tuple[int, int]:
+            non_map_overhead = max(0, vram_bytes - map_bytes)
+            available_map_limit = max(0, effective_vram_limit - non_map_overhead)
+            return vram_bytes + incoming_bytes, max(0, predicted_map_bytes - available_map_limit)
+
+        predicted_vram, excess_bytes = _compute_excess(current_vram)
+        if excess_bytes > 0 and torch.cuda.is_available() and self.device.type == "cuda":
+            if hasattr(torch.cuda, "ipc_collect"):
+                try:
+                    torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+            if torch.cuda.memory_reserved(self.device) > torch.cuda.memory_allocated(self.device):
+                torch.cuda.empty_cache()
+            current_vram = self.get_current_vram_bytes()
+            predicted_vram, excess_bytes = _compute_excess(current_vram)
+
+        return current_vram, predicted_vram, excess_bytes, effective_vram_limit
+
     def check_keyframe(
         self,
         current_model_or_params: Any,
@@ -197,7 +307,8 @@ class BitwiseMemoryController:
         predicted_map_bytes = map_bytes + incoming_bytes
         predicted_vram = current_vram + incoming_bytes
 
-        # 1. Explicit Map Budget Mode: trigger strictly when (map_gaussian_size + incoming_gaussian_size) > limit
+        # 1. Explicit Map Budget Mode: trigger when (map_gaussian_size + incoming_gaussian_size) > limit
+        # (and also guard against VRAM headroom overflow when vram_limit_bytes is configured)
         if self.budget_mode == "map":
             target_limit = self.map_limit_bytes if self.map_limit_bytes is not None else self.vram_limit_bytes
             if target_limit is None or target_limit <= 0:
@@ -215,17 +326,34 @@ class BitwiseMemoryController:
                     required_prune_count=0,
                     bytes_per_gaussian=bytes_per_gaussian,
                     utilization_fraction=0.0,
+                    budget_mode=self.budget_mode,
+                    map_max_limit_bytes=0,
                 )
                 self.history.append(status)
                 return status
 
-            excess_bytes = max(0, predicted_map_bytes - target_limit)
+            low_target = int(round(target_limit * self.map_low_watermark_fraction))
+            excess_map_bytes = max(0, predicted_map_bytes - low_target) if predicted_map_bytes > target_limit else 0
+            excess_vram_bytes = 0
+            if self.vram_limit_bytes is not None and self.vram_limit_bytes > 0:
+                current_vram, predicted_vram, excess_vram_bytes, _ = self._compute_vram_excess_with_reclaim(
+                    current_vram, map_bytes, incoming_bytes, predicted_map_bytes
+                )
+            excess_bytes = max(excess_map_bytes, excess_vram_bytes)
             should_prune = excess_bytes > 0
             required_prune_count = 0
             if should_prune and bytes_per_gaussian > 0:
                 required_prune_count = int(math.ceil(excess_bytes / bytes_per_gaussian))
                 if current_gaussian_count > 1:
-                    required_prune_count = min(required_prune_count, current_gaussian_count - 1)
+                    if excess_map_bytes >= excess_vram_bytes:
+                        max_prunable = current_gaussian_count - 1
+                    elif self.vram_limit_bytes and self.vram_limit_bytes >= 256 * (1024 ** 2) and current_gaussian_count > self.min_map_survivors:
+                        max_prunable = current_gaussian_count - self.min_map_survivors
+                    else:
+                        max_prunable = current_gaussian_count - 1
+                    required_prune_count = min(required_prune_count, max(0, max_prunable))
+                    if required_prune_count == 0:
+                        should_prune = False
 
             utilization = float(map_bytes) / float(target_limit)
             status = MemoryControllerStatus(
@@ -236,12 +364,14 @@ class BitwiseMemoryController:
                 incoming_bytes=incoming_bytes,
                 predicted_vram_bytes=predicted_vram,
                 predicted_map_bytes=predicted_map_bytes,
-                vram_max_limit_bytes=target_limit,
+                vram_max_limit_bytes=self.vram_limit_bytes if (self.vram_limit_bytes is not None and self.vram_limit_bytes > 0) else target_limit,
                 effective_limit_bytes=target_limit,
                 excess_bytes=excess_bytes,
                 required_prune_count=required_prune_count,
                 bytes_per_gaussian=bytes_per_gaussian,
                 utilization_fraction=utilization,
+                budget_mode=self.budget_mode,
+                map_max_limit_bytes=target_limit,
             )
             self.history.append(status)
             return status
@@ -262,22 +392,16 @@ class BitwiseMemoryController:
                 required_prune_count=0,
                 bytes_per_gaussian=bytes_per_gaussian,
                 utilization_fraction=0.0,
+                budget_mode=self.budget_mode,
+                map_max_limit_bytes=0,
             )
             self.history.append(status)
             return status
 
-        # Dynamic safety headroom for working CUDA buffers
-        dynamic_incoming_headroom = int(incoming_bytes * 1.35)
-        static_headroom = int(self.vram_limit_bytes * self.headroom_fraction)
-        effective_headroom_bytes = max(static_headroom, dynamic_incoming_headroom)
-        effective_vram_limit = max(0, self.vram_limit_bytes - effective_headroom_bytes)
+        current_vram, predicted_vram, excess_bytes, effective_vram_limit = self._compute_vram_excess_with_reclaim(
+            current_vram, map_bytes, incoming_bytes, predicted_map_bytes
+        )
 
-        # Available headroom strictly for map + incoming after non-map CUDA runtime overhead
-        non_map_overhead = max(0, current_vram - map_bytes)
-        available_map_limit = max(0, effective_vram_limit - non_map_overhead)
-
-        # Excess is identically (map_gaussian_size + incoming_gaussian_size) - available_map_limit
-        excess_bytes = max(0, predicted_map_bytes - available_map_limit)
         should_prune = excess_bytes > 0
 
         required_prune_count = 0
@@ -309,6 +433,8 @@ class BitwiseMemoryController:
             required_prune_count=required_prune_count,
             bytes_per_gaussian=bytes_per_gaussian,
             utilization_fraction=utilization,
+            budget_mode=self.budget_mode,
+            map_max_limit_bytes=0,
         )
         self.history.append(status)
         return status

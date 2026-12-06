@@ -637,6 +637,33 @@ class MultiHeuristicPruner:
 
         return scores
 
+    @staticmethod
+    def compute_min_opacity_mask(model_or_data: Any, min_opacity: float = 0.1) -> torch.Tensor:
+        """Returns a boolean mask for Gaussians with opacity < min_opacity.
+
+        Guards against emptying the entire map by preserving the highest-opacity Gaussian.
+        Supports both MonoGS ``GaussianModel`` and SGS-SLAM parameter dicts.
+        """
+        if hasattr(model_or_data, "get_opacity"):
+            opacity = model_or_data.get_opacity.reshape(-1)
+        elif isinstance(model_or_data, dict) and "logit_opacities" in model_or_data:
+            opacity = torch.sigmoid(model_or_data["logit_opacities"]).reshape(-1)
+        elif isinstance(model_or_data, dict) and "means3D" in model_or_data:
+            n = int(model_or_data["means3D"].shape[0])
+            return torch.zeros(n, dtype=torch.bool, device=model_or_data["means3D"].device)
+        else:
+            raise ValueError(f"Unsupported model format for opacity mask: {type(model_or_data)}")
+
+        n = int(opacity.shape[0])
+        if n == 0 or float(min_opacity) <= 0.0:
+            return torch.zeros(n, dtype=torch.bool, device=opacity.device)
+
+        prune_mask = opacity < float(min_opacity)
+        if int(prune_mask.sum().item()) == n:
+            prune_mask = prune_mask.clone()
+            prune_mask[torch.argmax(opacity)] = False
+        return prune_mask
+
     def compute_composite_score(
         self,
         scores_dict: Dict[str, torch.Tensor],

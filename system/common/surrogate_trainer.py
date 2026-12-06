@@ -286,6 +286,7 @@ def load_surrogate_snapshots(
     max_samples_per_snapshot: Optional[int] = 15000,
     target_transform: str = "log1p",
     seed: int = 42,
+    min_opacity_filter: float = 0.0,
 ) -> SnapshotDataset:
     """Loads dumped snapshots and constructs static (X, y, groups) arrays for surrogate training."""
     files = _collect_snapshot_files(snapshot_source)
@@ -307,11 +308,19 @@ def load_surrogate_snapshots(
         if "heuristic_names" in payload and len(payload["heuristic_names"]) == X_snap.shape[1]:
             names = list(payload["heuristic_names"])
 
-        n = min(X_snap.shape[0], y_snap_raw.shape[0])
+        n_orig = min(X_snap.shape[0], y_snap_raw.shape[0])
+        if n_orig == 0:
+            continue
+        X_snap = X_snap[:n_orig]
+        y_snap_raw = y_snap_raw[:n_orig]
+        if float(min_opacity_filter) > 0.0 and "opacity" in names:
+            op_idx = names.index("opacity")
+            keep = X_snap[:, op_idx] >= float(min_opacity_filter)
+            X_snap = X_snap[keep]
+            y_snap_raw = y_snap_raw[keep]
+        n = len(y_snap_raw)
         if n == 0:
             continue
-        X_snap = X_snap[:n]
-        y_snap_raw = y_snap_raw[:n]
         y_snap = _transform_snapshot_target(y_snap_raw, mode=target_transform)
 
         if max_samples_per_snapshot is not None and n > int(max_samples_per_snapshot):
@@ -326,7 +335,9 @@ def load_surrogate_snapshots(
         meta["snapshot_file"] = fpath
         meta["group_id"] = gid
         meta["num_samples_used"] = int(len(y_snap))
-        meta["num_gaussians_total"] = int(n)
+        meta["num_gaussians_total"] = int(n_orig)
+        meta["num_gaussians_after_opacity_filter"] = int(n)
+        meta["min_opacity_filter"] = float(min_opacity_filter)
         meta["nonzero_sensitivity_fraction"] = float(np.mean(y_snap_raw > 1e-18))
 
         X_list.append(X_snap)

@@ -140,6 +140,9 @@ class TestTransformerPruner(unittest.TestCase):
             {"system": "MonoGS", "dataset": "fr1_desk", "memory_mode": "custom", "vram_limit_gb": 2.0, "status": "Success", "wall_time_s": 220.0, "ate_rmse_m": 0.021, "psnr": 21.5, "ssim": 0.78, "lpips": 0.25, "peak_vram_mb": 1400.0, "fps": 2.4, "final_gaussians": 60000, "final_map_bits": 107520000, "pruned_gaussians": 180000, "pruned_size_mb": 40.0},
             {"system": "MonoGS", "dataset": "fr1_desk", "memory_mode": "mlp", "vram_limit_gb": 2.0, "status": "Success", "wall_time_s": 225.0, "ate_rmse_m": 0.018, "psnr": 22.3, "ssim": 0.80, "lpips": 0.23, "peak_vram_mb": 1350.0, "fps": 2.3, "final_gaussians": 58000, "final_map_bits": 103936000, "pruned_gaussians": 185000, "pruned_size_mb": 41.2},
             {"system": "MonoGS", "dataset": "fr1_desk", "memory_mode": "upstream", "vram_limit_gb": 2.0, "status": "Success", "wall_time_s": 210.0, "ate_rmse_m": 0.019, "psnr": 22.0, "ssim": 0.79, "lpips": 0.24, "peak_vram_mb": 1500.0, "fps": 2.5, "final_gaussians": 62000, "final_map_bits": 111104000, "pruned_gaussians": 140000, "pruned_size_mb": 30.0},
+            {"system": "MonoGS", "dataset": "fr1_desk", "memory_mode": "custom", "vram_limit_gb": 4.0, "status": "Success", "wall_time_s": 215.0, "ate_rmse_m": 0.019, "psnr": 21.9, "ssim": 0.79, "lpips": 0.24, "peak_vram_mb": 1620.0, "fps": 2.6, "final_gaussians": 64000, "final_map_bits": 114688000, "pruned_gaussians": 150000, "pruned_size_mb": 33.4},
+            {"system": "MonoGS", "dataset": "fr1_desk", "memory_mode": "mlp", "vram_limit_gb": 4.0, "status": "Success", "wall_time_s": 218.0, "ate_rmse_m": 0.016, "psnr": 22.7, "ssim": 0.81, "lpips": 0.22, "peak_vram_mb": 1580.0, "fps": 2.5, "final_gaussians": 61000, "final_map_bits": 109312000, "pruned_gaussians": 155000, "pruned_size_mb": 34.5},
+            {"system": "MonoGS", "dataset": "fr1_desk", "memory_mode": "upstream", "vram_limit_gb": 4.0, "status": "Success", "wall_time_s": 205.0, "ate_rmse_m": 0.018, "psnr": 22.4, "ssim": 0.80, "lpips": 0.23, "peak_vram_mb": 1700.0, "fps": 2.7, "final_gaussians": 66000, "final_map_bits": 118272000, "pruned_gaussians": 120000, "pruned_size_mb": 26.0},
         ]
         run_experiments.generate_comparison_artifacts(out_root, results)
 
@@ -150,7 +153,7 @@ class TestTransformerPruner(unittest.TestCase):
             md_txt = f.read()
         self.assertIn("**MLP**", md_txt)
         self.assertIn("Final Map (Mbits)", md_txt)
-        for p_suffix in ["vram_comparison.png", "ate_comparison.png", "psnr_comparison.png", "pruning_comparison.png", "final_map_size_comparison.png"]:
+        for p_suffix in ["vram_comparison.png", "ate_comparison.png", "psnr_comparison.png", "fps_comparison.png", "pruning_comparison.png", "final_map_size_comparison.png", "map_size_vs_fps_comparison.png"]:
             self.assertTrue(os.path.exists(os.path.join(out_root, "comparison_plots", f"MonoGS_fr1_desk_{p_suffix}")))
 
 

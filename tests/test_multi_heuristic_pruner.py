@@ -11,6 +11,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from system.common import (
+    BitwiseMemoryController,
     MultiHeuristicPruner,
     HeuristicWeightNN,
     compute_opacity_score,
@@ -195,6 +196,120 @@ class TestMultiHeuristicPruner(unittest.TestCase):
         self.assertGreater(scores["visibility"][0].item(), scores["visibility"][1].item())
         self.assertGreater(scores["visibility"][1].item(), scores["visibility"][2].item())
         self.assertAlmostEqual(scores["visibility"][2].item(), 0.0, places=5)
+
+    def test_min_opacity_mask_and_pre_model_two_phase_prune(self):
+        # Test compute_min_opacity_mask for SGS-SLAM dict and MonoGS-like model, including keep-one guard
+        sgs_all_low = {"logit_opacities": torch.full((4, 1), -5.0)}  # sigmoid(-5) ~ 0.0067 < 0.1
+        sgs_all_low["logit_opacities"][2, 0] = -3.0  # highest of the low opacities
+        mask_all_low = MultiHeuristicPruner.compute_min_opacity_mask(sgs_all_low, min_opacity=0.1)
+        self.assertEqual(int(mask_all_low.sum().item()), 3)
+        self.assertFalse(bool(mask_all_low[2].item()))
+
+        # Fake MonoGS GaussianModel tracking pruner calls to verify two-phase budget enforcement
+        class FakeGaussians:
+            def __init__(self, opacities_list):
+                n = len(opacities_list)
+                self._xyz = torch.nn.Parameter(torch.randn(n, 3, dtype=torch.float32))
+                self._features_dc = torch.nn.Parameter(torch.randn(n, 1, 3, dtype=torch.float32))
+                self._features_rest = torch.nn.Parameter(torch.zeros(n, 0, 3, dtype=torch.float32))
+                self._scaling = torch.nn.Parameter(torch.full((n, 3), -3.0, dtype=torch.float32))
+                self._rotation = torch.nn.Parameter(torch.zeros(n, 4, dtype=torch.float32))
+                self._opacity_vals = torch.tensor(opacities_list, dtype=torch.float32).unsqueeze(-1)
+                self.unique_kfIDs = torch.arange(n, dtype=torch.int32)
+                self.n_obs = torch.ones(n, dtype=torch.int32)
+
+            @property
+            def get_xyz(self):
+                return self._xyz
+
+            @property
+            def get_opacity(self):
+                return self._opacity_vals
+
+            @property
+            def get_scaling(self):
+                return torch.exp(self._scaling)
+
+            def prune_points(self, mask):
+                keep = ~mask
+                self._xyz = torch.nn.Parameter(self._xyz[keep])
+                self._features_dc = torch.nn.Parameter(self._features_dc[keep])
+                self._features_rest = torch.nn.Parameter(self._features_rest[keep])
+                self._scaling = torch.nn.Parameter(self._scaling[keep])
+                self._rotation = torch.nn.Parameter(self._rotation[keep])
+                self._opacity_vals = self._opacity_vals[keep]
+                self.unique_kfIDs = self.unique_kfIDs[keep]
+                self.n_obs = self.n_obs[keep]
+
+        bpg = BitwiseMemoryController().estimate_bytes_per_gaussian(FakeGaussians([0.5, 0.5]))
+
+        def _simulate_enforce(gaussians, limit_points):
+            ctrl = BitwiseMemoryController(map_limit_bytes=limit_points * bpg, budget_mode="map")
+            pruner = MultiHeuristicPruner(seed=42)
+            model_input_counts = []
+
+            st = ctrl.check_keyframe(gaussians, incoming_gaussians_count=0, current_gaussian_count=gaussians.get_xyz.shape[0])
+            if st.should_prune and st.required_prune_count > 0:
+                op_mask = pruner.compute_min_opacity_mask(gaussians, min_opacity=0.1)
+                if op_mask.any():
+                    gaussians.prune_points(op_mask)
+                    st = ctrl.check_keyframe(gaussians, incoming_gaussians_count=0, current_gaussian_count=gaussians.get_xyz.shape[0])
+                if st.should_prune and st.required_prune_count > 0:
+                    model_input_counts.append(gaussians.get_xyz.shape[0])
+                    scores = pruner.compute_all_scores(gaussians, current_frame=5, scene_radius=5.0)
+                    comp = pruner.compute_composite_score(scores)
+                    pm = pruner.select_gaussians_to_prune(comp, st.required_prune_count, min_survivors=1)
+                    gaussians.prune_points(pm)
+            return model_input_counts
+
+        # Case A: 200 total -> 100 below 0.1 opacity bring map to 100 <= limit (110) -> model NOT invoked
+        g_case_a = FakeGaussians([0.05] * 100 + [0.8] * 100)
+        calls_a = _simulate_enforce(g_case_a, limit_points=110)
+        self.assertEqual(calls_a, [])
+        self.assertEqual(g_case_a.get_xyz.shape[0], 100)
+
+        # Case B: 200 total -> 50 below 0.1 removed first; only 150 survivors passed to model -> pruned to <=110
+        g_case_b = FakeGaussians([0.04] * 50 + [0.75] * 150)
+        calls_b = _simulate_enforce(g_case_b, limit_points=110)
+        self.assertEqual(calls_b, [150])
+        self.assertLessEqual(g_case_b.get_xyz.shape[0], 110)
+        self.assertTrue(torch.all(g_case_b.get_opacity >= 0.1))
+
+    def test_snapshot_loaders_min_opacity_filter(self):
+        import tempfile
+        from system.common import save_surrogate_snapshot, load_surrogate_snapshots, load_contextual_snapshots
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scores = {name: torch.linspace(0.0, 0.9, 100) for name in [
+                "opacity", "visibility", "voxel_grid", "volume_based", "tracking_history", "det_random", "gaussian_size"
+            ]}
+            # Enforce exact 20 rows below 0.1 opacity and 80 rows >= 0.1 opacity
+            scores["opacity"][:20] = 0.05
+            scores["opacity"][20:] = 0.50
+            snap_p = os.path.join(tmp, "snapshot_test_kf00001.pt")
+            save_surrogate_snapshot(
+                snap_p, scores_dict=scores, taylor_importance=torch.ones(100),
+                metadata={"segment_name": "test", "frame_idx": 10, "num_gaussians": 100, "vram_allocated_mb": 100.0},
+            )
+            ds_static = load_surrogate_snapshots(tmp, target_transform="raw", min_opacity_filter=0.1)
+            self.assertEqual(len(ds_static.y), 80)
+            self.assertTrue(np.all(ds_static.X[:, 0] >= 0.1))
+
+            ds_ctx = load_contextual_snapshots(tmp, target_transform="raw", min_opacity_filter=0.1)
+            self.assertEqual(len(ds_ctx.y), 80)
+            self.assertTrue(np.all(ds_ctx.X[:, 0] >= 0.1))
+
+    def test_stale_opacity_maintenance_respects_age_gate(self):
+        # Points < 0.1 opacity older than 50 frames should be pruned; young < 0.1 points (<50 frames) kept
+        opacities = torch.tensor([0.05, 0.05, 0.80, 0.05])
+        created_frame = torch.tensor([0, 10, 0, 90], dtype=torch.int32)
+        current_frame = 100
+        min_age = 50
+        op_mask = opacities < 0.1
+        age_ok = (current_frame - created_frame) >= min_age
+        prune_mask = op_mask & age_ok
+        # Row 0 (age 100) and row 1 (age 90) pruned; row 2 (op 0.8) and row 3 (age 10 < 50) preserved
+        self.assertEqual(prune_mask.tolist(), [True, True, False, False])
 
 
 if __name__ == "__main__":

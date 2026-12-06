@@ -118,40 +118,67 @@ def eval_rendering(
     img_pred, img_gt, saved_frame_idx = [], [], []
     end_idx = len(frames) - 1 if iteration == "final" or "before_opt" else iteration
     psnr_array, ssim_array, lpips_array = [], [], []
-    cal_lpips = LearnedPerceptualImagePatchSimilarity(
-        net_type="alex", normalize=True
-    ).to("cuda")
+    lpips_device = torch.device("cuda")
+    try:
+        cal_lpips = LearnedPerceptualImagePatchSimilarity(
+            net_type="alex", normalize=True
+        ).to(lpips_device)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        lpips_device = torch.device("cpu")
+        cal_lpips = LearnedPerceptualImagePatchSimilarity(
+            net_type="alex", normalize=True
+        ).to(lpips_device)
     candidate_ids = range(0, end_idx, interval) if rendering_ids is None else rendering_ids
-    for idx in candidate_ids:
-        if rendering_ids is None and idx in kf_indices:
-            continue
-        if idx not in frames:
-            raise ValueError(f"Fixed rendering frame {idx} is missing")
-        saved_frame_idx.append(idx)
-        frame = frames[idx]
-        gt_image, _, _ = dataset[idx]
+    with torch.no_grad():
+        for idx in candidate_ids:
+            if rendering_ids is None and idx in kf_indices:
+                continue
+            if idx not in frames:
+                raise ValueError(f"Fixed rendering frame {idx} is missing")
+            saved_frame_idx.append(idx)
+            frame = frames[idx]
+            gt_image, _, _ = dataset[idx]
 
-        rendering = render(frame, gaussians, pipe, background)["render"]
-        image = torch.clamp(rendering, 0.0, 1.0)
+            rendering = render(frame, gaussians, pipe, background)["render"]
+            image = torch.clamp(rendering, 0.0, 1.0)
 
-        gt = (gt_image.cpu().numpy().transpose((1, 2, 0)) * 255).astype(np.uint8)
-        pred = (image.detach().cpu().numpy().transpose((1, 2, 0)) * 255).astype(
-            np.uint8
-        )
-        gt = cv2.cvtColor(gt, cv2.COLOR_BGR2RGB)
-        pred = cv2.cvtColor(pred, cv2.COLOR_BGR2RGB)
-        img_pred.append(pred)
-        img_gt.append(gt)
+            gt = (gt_image.cpu().numpy().transpose((1, 2, 0)) * 255).astype(np.uint8)
+            pred = (image.detach().cpu().numpy().transpose((1, 2, 0)) * 255).astype(
+                np.uint8
+            )
+            gt = cv2.cvtColor(gt, cv2.COLOR_BGR2RGB)
+            pred = cv2.cvtColor(pred, cv2.COLOR_BGR2RGB)
+            img_pred.append(pred)
+            img_gt.append(gt)
 
-        mask = gt_image > 0
+            mask = gt_image > 0
 
-        psnr_score = psnr((image[mask]).unsqueeze(0), (gt_image[mask]).unsqueeze(0))
-        ssim_score = ssim((image).unsqueeze(0), (gt_image).unsqueeze(0))
-        lpips_score = cal_lpips((image).unsqueeze(0), (gt_image).unsqueeze(0))
+            psnr_score = psnr((image[mask]).unsqueeze(0), (gt_image[mask]).unsqueeze(0))
+            ssim_score = ssim((image).unsqueeze(0), (gt_image).unsqueeze(0))
+            if lpips_device.type == "cuda":
+                try:
+                    lpips_score = cal_lpips((image).unsqueeze(0), (gt_image).unsqueeze(0))
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+                    lpips_device = torch.device("cpu")
+                    cal_lpips = cal_lpips.to(lpips_device)
+                    lpips_score = cal_lpips(
+                        image.detach().cpu().unsqueeze(0),
+                        gt_image.detach().cpu().unsqueeze(0),
+                    )
+            else:
+                lpips_score = cal_lpips(
+                    image.detach().cpu().unsqueeze(0),
+                    gt_image.detach().cpu().unsqueeze(0),
+                )
 
-        psnr_array.append(psnr_score.item())
-        ssim_array.append(ssim_score.item())
-        lpips_array.append(lpips_score.item())
+            psnr_array.append(psnr_score.item())
+            ssim_array.append(ssim_score.item())
+            lpips_array.append(lpips_score.item())
+    del cal_lpips
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     output = dict()
     output["mean_psnr"] = float(np.mean(psnr_array))

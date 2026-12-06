@@ -30,7 +30,9 @@ from .surrogate_trainer import (
     HEURISTIC_NAMES,
     _collect_snapshot_files,
     _transform_snapshot_target,
+    coefficients_to_deployment_weights,
     evaluate_predictions,
+    fit_ridge_cv,
     split_by_group,
     standardize_features,
     _safe_spearman,
@@ -114,6 +116,7 @@ def load_contextual_snapshots(
     target_transform: str = "log1p",
     default_vram_limit_gb: float = 8.0,
     seed: int = 42,
+    min_opacity_filter: float = 0.0,
 ) -> ContextualSnapshotDataset:
     """Loads surrogate snapshots and augments each Gaussian row with SLAM state context."""
     files = _collect_snapshot_files(snapshot_source)
@@ -137,11 +140,19 @@ def load_contextual_snapshots(
         if "heuristic_names" in payload and len(payload["heuristic_names"]) == X_heur.shape[1]:
             heur_names = list(payload["heuristic_names"])
 
-        n = min(X_heur.shape[0], y_snap_raw.shape[0])
+        n_orig = min(X_heur.shape[0], y_snap_raw.shape[0])
+        if n_orig == 0:
+            continue
+        X_heur = X_heur[:n_orig]
+        y_snap_raw = y_snap_raw[:n_orig]
+        if float(min_opacity_filter) > 0.0 and "opacity" in heur_names:
+            op_idx = heur_names.index("opacity")
+            keep = X_heur[:, op_idx] >= float(min_opacity_filter)
+            X_heur = X_heur[keep]
+            y_snap_raw = y_snap_raw[keep]
+        n = len(y_snap_raw)
         if n == 0:
             continue
-        X_heur = X_heur[:n]
-        y_snap_raw = y_snap_raw[:n]
         y_snap = _transform_snapshot_target(y_snap_raw, mode=target_transform)
 
         if max_samples_per_snapshot is not None and n > int(max_samples_per_snapshot):
@@ -177,7 +188,9 @@ def load_contextual_snapshots(
         meta["snapshot_file"] = fpath
         meta["group_id"] = gid
         meta["num_samples_used"] = int(len(y_snap))
-        meta["num_gaussians_total"] = int(n)
+        meta["num_gaussians_total"] = int(n_orig)
+        meta["num_gaussians_after_opacity_filter"] = int(n)
+        meta["min_opacity_filter"] = float(min_opacity_filter)
         meta["memory_fullness"] = round(float(ctx_vec[0]), 6)
         meta["map_size_norm"] = round(float(ctx_vec[1]), 6)
         meta["trajectory_progress"] = round(float(ctx_vec[2]), 6)
@@ -971,6 +984,18 @@ def train_and_analyze_transformer_and_mlp(
         if "opacity" in dataset.feature_names
         else np.zeros(len(y_va), dtype=np.float64)
     )
+    heur_cols = [dataset.feature_names.index(h) for h in HEURISTIC_NAMES if h in dataset.feature_names]
+    heur_names_used = [h for h in HEURISTIC_NAMES if h in dataset.feature_names]
+    if heur_cols:
+        X_tr_h_std, _, _, h_feat_std = standardize_features(X_tr[:, heur_cols], X_va[:, heur_cols])
+        ridge_model = fit_ridge_cv(X_tr_h_std, y_tr, g_tr, feature_std=h_feat_std)
+        ridge_weights = coefficients_to_deployment_weights(
+            ridge_model["coef_std"], h_feat_std, heur_names_used
+        )
+        w_ridge = np.array([ridge_weights.get(h, 0.0) for h in heur_names_used], dtype=np.float64)
+        ridge_va_pred = X_va[:, heur_cols] @ w_ridge
+    else:
+        ridge_va_pred = np.zeros(len(y_va), dtype=np.float64)
 
     total_time_s = time.perf_counter() - t_start
     diagnostics_cache = {
@@ -978,6 +1003,7 @@ def train_and_analyze_transformer_and_mlp(
         "g_va": g_va,
         "teacher_va_pred": distill_info.pop("teacher_va_pred"),
         "student_va_pred": distill_info.pop("student_va_pred"),
+        "ridge_va_pred": ridge_va_pred,
         "uniform_va_pred": uniform_va_pred,
         "upstream_va_pred": upstream_va_pred,
     }
@@ -1173,7 +1199,7 @@ def save_transformer_analysis_artifacts(
             plt.close(fig)
             plot_paths["regime_heatmap_plot"] = p2
 
-        # Plot 3: Bottom-k Pruning Alignment (FT-Transformer vs Distilled 2-Layer MLP vs Uniform vs Upstream)
+        # Plot 3: Bottom-k Pruning Alignment (FT-Transformer vs Distilled 2-Layer MLP vs Upstream)
         if cache is not None:
             fig, ax = plt.subplots(figsize=(8.5, 5))
             ks = [0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
@@ -1181,15 +1207,15 @@ def save_transformer_analysis_artifacts(
             g_va = cache["g_va"]
             ft_rec = [evaluate_predictions(y_va, cache["teacher_va_pred"], groups=g_va, bottom_k_frac=k)["bottom_20_recall"] * 100.0 for k in ks]
             mlp_rec = [evaluate_predictions(y_va, cache["student_va_pred"], groups=g_va, bottom_k_frac=k)["bottom_20_recall"] * 100.0 for k in ks]
-            unif_rec = [evaluate_predictions(y_va, cache["uniform_va_pred"], groups=g_va, bottom_k_frac=k)["bottom_20_recall"] * 100.0 for k in ks]
 
             ax.plot([k * 100 for k in ks], ft_rec, "o-", linewidth=2.2, label="FT-Transformer (Teacher)", color="#9467bd")
             ax.plot([k * 100 for k in ks], mlp_rec, "^-", linewidth=2.2, label="Distilled 2-Layer MLP (Live)", color="#2ca02c")
-            ax.plot([k * 100 for k in ks], unif_rec, "s--", linewidth=1.8, label="Uniform Default Weights", color="#1f77b4")
+            if "ridge_va_pred" in cache:
+                ridge_rec = [evaluate_predictions(y_va, cache["ridge_va_pred"], groups=g_va, bottom_k_frac=k)["bottom_20_recall"] * 100.0 for k in ks]
+                ax.plot([k * 100 for k in ks], ridge_rec, "v--", linewidth=2.0, label="Custom Linear (Ridge)", color="#1f77b4")
             if "upstream_va_pred" in cache:
                 up_rec = [evaluate_predictions(y_va, cache["upstream_va_pred"], groups=g_va, bottom_k_frac=k)["bottom_20_recall"] * 100.0 for k in ks]
                 ax.plot([k * 100 for k in ks], up_rec, "d-.", linewidth=1.8, label="Upstream MonoGS (Opacity-Only)", color="#d62728")
-            ax.plot([k * 100 for k in ks], [k * 100 for k in ks], ":", linewidth=1.5, label="Random Baseline", color="#7f7f7f")
             ax.set_xlabel("Pruning Budget Fraction (% Lowest-Scored Gaussians Evicted)", fontsize=10, fontweight="bold")
             ax.set_ylabel("Overlap with True Lowest-Taylor-Sensitivity (%)", fontsize=10, fontweight="bold")
             ax.set_title("Distilled 2-Layer MLP Fidelity & Taylor Sensitivity Alignment", fontsize=12, fontweight="bold")

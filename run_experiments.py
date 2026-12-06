@@ -22,43 +22,50 @@ DEFAULT_SYSTEMS = ["MonoGS"]#, "SGS-SLAM"]
 
 # Datasets to evaluate (TUM RGB-D sequences)
 # Options: any combination of ["fr1_desk", "fr2_xyz", "fr3_office"] or ["all"]
-DEFAULT_DATASETS = ["fr3_office"]#, "fr2_xyz", "fr3_office"]
+DEFAULT_DATASETS = ["fr1_desk"]#, "fr2_xyz", "fr3_office"]
 
 # Pruning & Memory Management modes to compare:
 #   * "none"     : Unconstrained (all pruning disabled, unbounded Gaussian accumulation)
 #   * "custom"   : Constrained via Bitwise Memory Controller + Multi-Heuristic Linear Sum
 #   * "mlp"      : Constrained via Bitwise Memory Controller + Distilled 2-Layer MLP Pruner
 #   * "upstream" : Constrained via original system pruning mechanisms
-DEFAULT_PRUNING_MODES = ["upstream", "custom", "mlp", "none"]
+DEFAULT_PRUNING_MODES = ["custom", "mlp"]
 
 # VRAM memory constraints in GB to evaluate for constrained modes ("custom", "mlp", & "upstream")
 # The suite runs each constrained mode across every constraint in this list.
 # Example: [1.0, 2.0, 4.0, 8.0]
-DEFAULT_VRAM_LIMITS_GB = [0.5, 1.0, 2.0, 4.0, 8.0]
+DEFAULT_VRAM_LIMITS_GB = [0.25, 0.5, 1.0]
 
 # Should unconstrained ("none") mode also be run at each VRAM constraint to test OOM?
 #   * False: Runs "none" once per dataset with unlimited memory (pure unconstrained baseline)
 #   * True : Runs "none" for every constraint in DEFAULT_VRAM_LIMITS_GB to evaluate OOM behavior
 DEFAULT_RUN_NONE_PER_LIMIT = True
 
-# Default Heuristic Weights for Custom Multi-Heuristic Pruning
+# Default Heuristic Weights for Custom Multi-Heuristic Pruning (learned on opacity >= 0.1 survivors)
 DEFAULT_HEURISTIC_WEIGHTS = {
-    "opacity": 0.063234,
-    "visibility": 0.096545,
-    "voxel_grid": 0.033962,
-    "volume_based": 0.116167,
-    "tracking_history": 0.546762,
-    "det_random": 0.00084,
-    "gaussian_size": 0.14249,
+    "opacity": 0.041683,
+    "visibility": 0.094368,
+    "voxel_grid": 0.038588,
+    "volume_based": 0.117839,
+    "tracking_history": 0.563273,
+    "det_random": 0.000747,
+    "gaussian_size": 0.143501,
 }
 
 # Distilled 2-layer MLP model file (produced by train_ft_transformer.py) used when memory_mode == "mlp"
 DEFAULT_MLP_MODEL_PATH = "models/distilled_pruner_mlp.pt"
 
 # Optional explicit Gaussian Map size cap in MB (when set, prunes strictly when
-# map_gaussian_size + incoming_gaussian_size > map_limit_mb; None = use vram_limit_gb)
+# map_gaussian_size + incoming_gaussian_size > map_limit_mb; None = scale dynamically from net VRAM)
 DEFAULT_MAP_LIMIT_MB = None
-DEFAULT_SINGLE_THREAD = False     # Set True for deterministic keyframe scheduling across runs
+DEFAULT_MAP_LIMIT_SCALE = 0.1           # Scale factor applied to net VRAM above fixed runtime overhead
+DEFAULT_MIN_MAP_LIMIT_MBITS = 150.0       # Minimum map budget floor in Mbits (~17.88 MiB)
+DEFAULT_BASE_VRAM_OVERHEAD_MB = 200.0     # Fixed non-map CUDA/renderer/context overhead (MB)
+DEFAULT_MAP_LOW_WATERMARK_FRACTION = 0.85 # Hysteresis low watermark fraction on map-limit prune
+DEFAULT_CUSTOM_MIN_OPACITY = 0.1          # Pre-model automatic opacity filter under custom & mlp modes
+DEFAULT_CUSTOM_DENSIFY_MIN_OPACITY = 0.04 # Periodic densify_and_prune floor under custom & mlp modes
+DEFAULT_CUSTOM_MIN_OPACITY_AGE_FRAMES = 50# Age (frames) after which stale <0.1 Gaussians are auto-cleaned
+DEFAULT_SINGLE_THREAD = True              # Set True for deterministic keyframe scheduling across runs
 
 # Output and Evaluation Settings
 DEFAULT_OUTPUT_DIR = "benchmark_results"
@@ -95,6 +102,7 @@ from system.common import (
     MultiHeuristicPruner,
     MetricsTracker,
     MapVideoRenderer,
+    compute_scaled_map_limit_mb,
 )
 
 TUM_SEQUENCES = {
@@ -183,6 +191,13 @@ def setup_experiment_config(
     max_frames: Optional[int] = None,
     custom_python_exe: Optional[str] = None,
     map_limit_mb: Optional[float] = None,
+    map_limit_scale: Optional[float] = DEFAULT_MAP_LIMIT_SCALE,
+    min_map_limit_mbits: float = DEFAULT_MIN_MAP_LIMIT_MBITS,
+    base_overhead_mb: float = DEFAULT_BASE_VRAM_OVERHEAD_MB,
+    map_low_watermark_fraction: float = DEFAULT_MAP_LOW_WATERMARK_FRACTION,
+    min_opacity_threshold: float = DEFAULT_CUSTOM_MIN_OPACITY,
+    densify_min_opacity: float = DEFAULT_CUSTOM_DENSIFY_MIN_OPACITY,
+    min_opacity_age_frames: int = DEFAULT_CUSTOM_MIN_OPACITY_AGE_FRAMES,
     single_thread: bool = False,
     mlp_model_path: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -205,6 +220,13 @@ def setup_experiment_config(
         "memory_mode": memory_mode,
         "vram_limit_gb": vram_limit_gb,
         "map_limit_mb": map_limit_mb,
+        "map_limit_scale": map_limit_scale,
+        "min_map_limit_mbits": float(min_map_limit_mbits),
+        "base_overhead_mb": float(base_overhead_mb),
+        "map_low_watermark_fraction": float(map_low_watermark_fraction),
+        "min_opacity_threshold": float(min_opacity_threshold),
+        "densify_min_opacity": float(densify_min_opacity),
+        "min_opacity_age_frames": int(min_opacity_age_frames),
         "single_thread": bool(single_thread),
         "heuristic_weights": heuristic_weights,
         "mlp_model_path": resolved_mlp_path,
@@ -309,6 +331,13 @@ if __name__ == "__main__":
     memory_mode = "{config_info["memory_mode"]}"
     vram_limit = {config_info["vram_limit_gb"] if config_info["vram_limit_gb"] is not None else "None"}
     map_limit_mb = {config_info.get("map_limit_mb") if config_info.get("map_limit_mb") is not None else "None"}
+    map_limit_scale = {config_info.get("map_limit_scale") if config_info.get("map_limit_scale") is not None else "None"}
+    min_map_limit_mbits = {config_info.get("min_map_limit_mbits", DEFAULT_MIN_MAP_LIMIT_MBITS)}
+    base_overhead_mb = {config_info.get("base_overhead_mb", DEFAULT_BASE_VRAM_OVERHEAD_MB)}
+    map_low_watermark_fraction = {config_info.get("map_low_watermark_fraction", DEFAULT_MAP_LOW_WATERMARK_FRACTION)}
+    min_opacity_threshold = {config_info.get("min_opacity_threshold", DEFAULT_CUSTOM_MIN_OPACITY)}
+    densify_min_opacity = {config_info.get("densify_min_opacity", DEFAULT_CUSTOM_DENSIFY_MIN_OPACITY)}
+    min_opacity_age_frames = {config_info.get("min_opacity_age_frames", DEFAULT_CUSTOM_MIN_OPACITY_AGE_FRAMES)}
     weights = {json.dumps(config_info["heuristic_weights"])}
     mlp_model_path = {json.dumps(config_info.get("mlp_model_path"))}
 
@@ -331,7 +360,14 @@ if __name__ == "__main__":
             "disabled": False,
             "vram_limit_gb": vram_limit,
             "map_limit_mb": map_limit_mb,
-            "budget_mode": "map" if map_limit_mb is not None else "vram",
+            "map_limit_scale": map_limit_scale,
+            "min_map_limit_mbits": min_map_limit_mbits,
+            "base_overhead_mb": base_overhead_mb,
+            "map_low_watermark_fraction": map_low_watermark_fraction,
+            "min_opacity_threshold": min_opacity_threshold,
+            "densify_min_opacity": densify_min_opacity,
+            "min_opacity_age_frames": min_opacity_age_frames,
+            "budget_mode": "map" if map_limit_mb is not None else "auto",
             "heuristic_weights": weights,
             "mlp_model_path": mlp_model_path,
         }}
@@ -339,7 +375,7 @@ if __name__ == "__main__":
         config["vram_limit_gb"] = vram_limit
         config["map_limit_mb"] = map_limit_mb
         label = "Distilled 2-Layer MLP Pruning" if memory_mode == "mlp" else "Multi-Heuristic Linear Pruning"
-        print(f"[Runner] Running with Bitwise Controller + {{label}} (vram={{vram_limit}} GB, map_limit={{map_limit_mb}} MB)")
+        print(f"[Runner] Running with Bitwise Controller + {{label}} (vram={{vram_limit}} GB, map_limit={{map_limit_mb}} MB, low_wm={{map_low_watermark_fraction}}, densify_floor={{densify_min_opacity}}, pre_model_op={{min_opacity_threshold}})")
     else: # upstream
         config["MemoryManagement"] = {{"mode": "upstream", "disabled": False}}
         if vram_limit is not None:
@@ -381,9 +417,11 @@ if __name__ == "__main__":
             except Exception:
                 pass
 
-        # Collect online FPS from online_summary.json
+        # Collect online FPS & online-only parent CUDA peak from online_summary.json (before LPIPS eval)
         online_sum_file = os.path.join(output_dir, "online_summary.json")
         total_frames = 1
+        vram_peak = 0
+        vram_reserved = 0
         if os.path.exists(online_sum_file):
             try:
                 with open(online_sum_file, "r") as f:
@@ -392,23 +430,29 @@ if __name__ == "__main__":
                         metrics.fps_records.append(float(osum["online_fps"]))
                     if "frames" in osum:
                         total_frames = int(osum["frames"])
+                    if "parent_cuda_peak_allocated_bytes" in osum:
+                        vram_peak = max(vram_peak, int(osum["parent_cuda_peak_allocated_bytes"]))
+                    if "parent_cuda_peak_reserved_bytes" in osum:
+                        vram_reserved = max(vram_reserved, int(osum["parent_cuda_peak_reserved_bytes"]))
             except Exception:
                 pass
+        if vram_peak == 0 and torch.cuda.is_available():
+            vram_peak = torch.cuda.max_memory_allocated()
+            vram_reserved = torch.cuda.max_memory_reserved()
 
-        # Record peak memory & frames (include BackEnd child process telemetry if present)
-        vram_peak = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
-        vram_reserved = torch.cuda.max_memory_reserved() if torch.cuda.is_available() else 0
+        # Include BackEnd and FrontEnd child process online SLAM telemetry peaks
         try:
             import csv as _csv
-            for _tcsv in sorted(glob.glob(os.path.join(output_dir, "telemetry_backend_*.csv"))):
-                with open(_tcsv, "r", newline="", encoding="utf-8") as _tf:
-                    for _row in _csv.DictReader(_tf):
-                        _alloc = _row.get("cuda_peak_allocated_bytes")
-                        _res = _row.get("cuda_peak_reserved_bytes")
-                        if _alloc:
-                            vram_peak = max(vram_peak, int(float(_alloc)))
-                        if _res:
-                            vram_reserved = max(vram_reserved, int(float(_res)))
+            for _pat in ("telemetry_backend_*.csv", "telemetry_frontend_*.csv"):
+                for _tcsv in sorted(glob.glob(os.path.join(output_dir, _pat))):
+                    with open(_tcsv, "r", newline="", encoding="utf-8") as _tf:
+                        for _row in _csv.DictReader(_tf):
+                            _alloc = _row.get("cuda_peak_allocated_bytes")
+                            _res = _row.get("cuda_peak_reserved_bytes")
+                            if _alloc:
+                                vram_peak = max(vram_peak, int(float(_alloc)))
+                            if _res:
+                                vram_reserved = max(vram_reserved, int(float(_res)))
         except Exception:
             pass
 
@@ -424,7 +468,7 @@ if __name__ == "__main__":
             gaussian_count=final_count,
             vram_allocated_bytes=vram_peak,
             vram_reserved_bytes=vram_reserved,
-            frame_duration_s=time.time() - start_time,
+            frame_duration_s=(1.0 / metrics.fps_records[0]) if metrics.fps_records else (time.time() - start_time),
             final_map_bytes=final_map_bytes,
         )
 
@@ -446,6 +490,8 @@ if __name__ == "__main__":
 
         # Reconstructed map video export along camera trajectory (30 FPS continuous smoothing)
         if {config_info.get("generate_video", True)}:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             video_renderer = MapVideoRenderer(output_dir, fps={config_info.get("video_fps", 30)})
             render_imgs = []
             
@@ -643,19 +689,20 @@ if __name__ == "__main__":
         except Exception:
             pass
 
-    # Ensure MonoGS Peak VRAM includes BackEnd child process peak if higher
+    # Ensure MonoGS Peak VRAM includes both BackEnd and FrontEnd telemetry peaks if higher
     try:
-        be_peak_bytes = 0
-        for tcsv in sorted(glob.glob(os.path.join(output_dir, "telemetry_backend_*.csv"))):
-            with open(tcsv, "r", newline="", encoding="utf-8") as tf:
-                for row in csv.DictReader(tf):
-                    alloc = row.get("cuda_peak_allocated_bytes")
-                    if alloc:
-                        be_peak_bytes = max(be_peak_bytes, int(float(alloc)))
-        if be_peak_bytes > 0:
-            be_peak_mb = be_peak_bytes / (1024 ** 2)
-            if result_data["peak_vram_mb"] is None or be_peak_mb > float(result_data["peak_vram_mb"]):
-                result_data["peak_vram_mb"] = be_peak_mb
+        proc_peak_bytes = 0
+        for pattern in ("telemetry_backend_*.csv", "telemetry_frontend_*.csv"):
+            for tcsv in sorted(glob.glob(os.path.join(output_dir, pattern))):
+                with open(tcsv, "r", newline="", encoding="utf-8") as tf:
+                    for row in csv.DictReader(tf):
+                        alloc = row.get("cuda_peak_allocated_bytes")
+                        if alloc:
+                            proc_peak_bytes = max(proc_peak_bytes, int(float(alloc)))
+        if proc_peak_bytes > 0:
+            proc_peak_mb = proc_peak_bytes / (1024 ** 2)
+            if result_data["peak_vram_mb"] is None or proc_peak_mb > float(result_data["peak_vram_mb"]):
+                result_data["peak_vram_mb"] = proc_peak_mb
     except Exception:
         pass
 
@@ -746,6 +793,11 @@ config = dict(
     memory_management="{config_info["memory_mode"]}",
     vram_limit_gb={config_info["vram_limit_gb"] if config_info["vram_limit_gb"] is not None else "None"},
     map_limit_mb={config_info.get("map_limit_mb") if config_info.get("map_limit_mb") is not None else "None"},
+    map_limit_scale={config_info.get("map_limit_scale") if config_info.get("map_limit_scale") is not None else "None"},
+    min_map_limit_mbits={config_info.get("min_map_limit_mbits", DEFAULT_MIN_MAP_LIMIT_MBITS)},
+    base_overhead_mb={config_info.get("base_overhead_mb", DEFAULT_BASE_VRAM_OVERHEAD_MB)},
+    map_low_watermark_fraction={config_info.get("map_low_watermark_fraction", DEFAULT_MAP_LOW_WATERMARK_FRACTION)},
+    min_opacity_threshold={config_info.get("min_opacity_threshold", DEFAULT_CUSTOM_MIN_OPACITY)},
     budget_mode="{"map" if config_info.get("map_limit_mb") is not None else "auto"}",
     heuristic_weights={config_info["heuristic_weights"]},
     mlp_model_path={json.dumps(config_info.get("mlp_model_path"))},
@@ -788,8 +840,8 @@ config = dict(
             remove_big_after=0,
             stop_after=20,
             prune_every=20,
-            removal_opacity_threshold=0.005,
-            final_removal_opacity_threshold=0.005,
+            removal_opacity_threshold={config_info.get("densify_min_opacity", DEFAULT_CUSTOM_DENSIFY_MIN_OPACITY) if config_info["memory_mode"] in ("custom", "mlp") else 0.005},
+            final_removal_opacity_threshold={config_info.get("densify_min_opacity", DEFAULT_CUSTOM_DENSIFY_MIN_OPACITY) if config_info["memory_mode"] in ("custom", "mlp") else 0.005},
             reset_opacities=False,
             reset_opacities_every=500,
         ),
@@ -1138,136 +1190,81 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
                 if not active_styles:
                     active_styles = [st for st in constrained_styles if st[0] in ("custom", "upstream")]
 
-                n_modes = len(active_styles)
-                bar_width = min(0.28, 0.80 / max(n_modes, 1))
-                x = np.arange(len(limits))
-                none_pt = next((r for r in subset if r["memory_mode"] == "none" and r["peak_vram_mb"]), None)
+                none_pt = next((r for r in subset if r["memory_mode"] == "none" and r.get("peak_vram_mb")), None)
+
+                def _plot_mode_series(ax, value_fn) -> None:
+                    for mode_key, mode_label, color, fmt in active_styles:
+                        pts = [
+                            (lim, next((value_fn(r) for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and value_fn(r) is not None), None))
+                            for lim in limits
+                        ]
+                        valid_pts = [(l, v) for l, v in pts if v is not None]
+                        if valid_pts:
+                            ax.plot([l for l, _ in valid_pts], [v for _, v in valid_pts], fmt, label=mode_label, color=color, linewidth=2)
+
+                def _finalize_axis(ax, xlabel: str, ylabel: str, title: str) -> None:
+                    ax.set_xlabel(xlabel, fontsize=11, fontweight="bold")
+                    ax.set_ylabel(ylabel, fontsize=11, fontweight="bold")
+                    ax.set_title(title, fontsize=12, fontweight="bold")
+                    _, labels = ax.get_legend_handles_labels()
+                    if labels:
+                        ax.legend(frameon=True)
+                    ax.grid(True, linestyle=":", alpha=0.6)
 
                 # Plot Peak VRAM vs Limit
                 fig, ax = plt.subplots(figsize=(8.5, 5))
-                for m_idx, (mode_key, mode_label, color, _) in enumerate(active_styles):
-                    offset = (m_idx - (n_modes - 1) / 2.0) * bar_width
-                    vals = [
-                        next((r["peak_vram_mb"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("peak_vram_mb")), 0)
-                        for lim in limits
-                    ]
-                    ax.bar(x + offset, vals, bar_width, label=mode_label, color=color)
-
+                _plot_mode_series(ax, lambda r: r.get("peak_vram_mb"))
                 if none_pt:
                     ax.axhline(none_pt["peak_vram_mb"], color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_pt['peak_vram_mb']:.0f} MB)")
-
-                ax.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
-                ax.set_ylabel("Peak VRAM Allocated (MB)", fontsize=11, fontweight="bold")
-                ax.set_title(f"{sys_name} - Peak VRAM vs Constraint ({seq})", fontsize=12, fontweight="bold")
-                ax.set_xticks(x)
-                ax.set_xticklabels([f"{l} GB" for l in limits])
-                handles, labels = ax.get_legend_handles_labels()
-                if labels:
-                    ax.legend(frameon=True)
-                ax.grid(True, linestyle=":", alpha=0.6)
+                _finalize_axis(ax, "VRAM Constraint (GB)", "Peak VRAM Allocated (MB)", f"{sys_name} - Peak VRAM vs Constraint ({seq})")
                 plt.tight_layout()
                 fig.savefig(os.path.join(plots_dir, f"{sys_name}_{seq}_vram_comparison.png"), dpi=150)
                 plt.close(fig)
 
                 # Plot Trajectory ATE RMSE vs Limit
                 fig, ax = plt.subplots(figsize=(8.5, 5))
-                for mode_key, mode_label, color, fmt in active_styles:
-                    pts = [
-                        (lim, next((r["ate_rmse_m"] * 100.0 for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("ate_rmse_m") is not None), None))
-                        for lim in limits
-                    ]
-                    valid_pts = [(l, a) for l, a in pts if a is not None]
-                    if valid_pts:
-                        ax.plot([l for l, _ in valid_pts], [a for _, a in valid_pts], fmt, label=mode_label, color=color, linewidth=2)
-
+                _plot_mode_series(ax, lambda r: r["ate_rmse_m"] * 100.0 if r.get("ate_rmse_m") is not None else None)
                 if none_pt and none_pt.get("ate_rmse_m") is not None:
                     ax.axhline(none_pt["ate_rmse_m"] * 100.0, color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_pt['ate_rmse_m']*100:.2f} cm)")
-
-                ax.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
-                ax.set_ylabel("Trajectory ATE RMSE (cm)", fontsize=11, fontweight="bold")
-                ax.set_title(f"{sys_name} - Trajectory Accuracy vs Constraint ({seq})", fontsize=12, fontweight="bold")
-                handles, labels = ax.get_legend_handles_labels()
-                if labels:
-                    ax.legend(frameon=True)
-                ax.grid(True, linestyle=":", alpha=0.6)
+                _finalize_axis(ax, "VRAM Constraint (GB)", "Trajectory ATE RMSE (cm)", f"{sys_name} - Trajectory Accuracy vs Constraint ({seq})")
                 plt.tight_layout()
                 fig.savefig(os.path.join(plots_dir, f"{sys_name}_{seq}_ate_comparison.png"), dpi=150)
                 plt.close(fig)
 
                 # Plot PSNR Quality vs Limit
                 fig, ax = plt.subplots(figsize=(8.5, 5))
-                for mode_key, mode_label, color, fmt in active_styles:
-                    pts = [
-                        (lim, next((r["psnr"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("psnr") is not None), None))
-                        for lim in limits
-                    ]
-                    valid_pts = [(l, p) for l, p in pts if p is not None]
-                    if valid_pts:
-                        ax.plot([l for l, _ in valid_pts], [p for _, p in valid_pts], fmt, label=mode_label, color=color, linewidth=2)
-
+                _plot_mode_series(ax, lambda r: r.get("psnr"))
                 if none_pt and none_pt.get("psnr") is not None:
                     ax.axhline(none_pt["psnr"], color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_pt['psnr']:.2f} dB)")
-
-                ax.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
-                ax.set_ylabel("Rendering Quality PSNR (dB)", fontsize=11, fontweight="bold")
-                ax.set_title(f"{sys_name} - Rendering Quality vs Constraint ({seq})", fontsize=12, fontweight="bold")
-                handles, labels = ax.get_legend_handles_labels()
-                if labels:
-                    ax.legend(frameon=True)
-                ax.grid(True, linestyle=":", alpha=0.6)
+                _finalize_axis(ax, "VRAM Constraint (GB)", "Rendering Quality PSNR (dB)", f"{sys_name} - Rendering Quality vs Constraint ({seq})")
                 plt.tight_layout()
                 fig.savefig(os.path.join(plots_dir, f"{sys_name}_{seq}_psnr_comparison.png"), dpi=150)
                 plt.close(fig)
 
+                # Plot FPS Throughput vs Limit
+                fig, ax = plt.subplots(figsize=(8.5, 5))
+                _plot_mode_series(ax, lambda r: r.get("fps"))
+                if none_pt and none_pt.get("fps") is not None:
+                    ax.axhline(none_pt["fps"], color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_pt['fps']:.2f} FPS)")
+                _finalize_axis(ax, "VRAM Constraint (GB)", "Throughput (Online FPS)", f"{sys_name} - FPS Throughput vs Constraint ({seq})")
+                plt.tight_layout()
+                fig.savefig(os.path.join(plots_dir, f"{sys_name}_{seq}_fps_comparison.png"), dpi=150)
+                plt.close(fig)
+
                 # Plot Pruned Gaussians Count & Size vs Limit
                 fig, (ax_cnt, ax_sz) = plt.subplots(1, 2, figsize=(14.5, 5))
-                for m_idx, (mode_key, mode_label, color, _) in enumerate(active_styles):
-                    offset = (m_idx - (n_modes - 1) / 2.0) * bar_width
-                    cnt_vals = [
-                        next((r["pruned_gaussians"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("pruned_gaussians") is not None), 0)
-                        for lim in limits
-                    ]
-                    sz_vals = [
-                        next((r["pruned_size_mb"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("pruned_size_mb") is not None), 0.0)
-                        for lim in limits
-                    ]
-                    ax_cnt.bar(x + offset, cnt_vals, bar_width, label=mode_label, color=color)
-                    ax_sz.bar(x + offset, sz_vals, bar_width, label=mode_label, color=color)
-
-                ax_cnt.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
-                ax_cnt.set_ylabel("Pruned Gaussians (Count)", fontsize=11, fontweight="bold")
-                ax_cnt.set_title(f"{sys_name} - Pruned Gaussians Count ({seq})", fontsize=12, fontweight="bold")
-                ax_cnt.set_xticks(x)
-                ax_cnt.set_xticklabels([f"{l} GB" for l in limits])
-                ax_cnt.legend(frameon=True)
-                ax_cnt.grid(True, linestyle=":", alpha=0.6)
-
-                ax_sz.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
-                ax_sz.set_ylabel("Pruned Memory Footprint (MB)", fontsize=11, fontweight="bold")
-                ax_sz.set_title(f"{sys_name} - Pruned VRAM Footprint ({seq})", fontsize=12, fontweight="bold")
-                ax_sz.set_xticks(x)
-                ax_sz.set_xticklabels([f"{l} GB" for l in limits])
-                ax_sz.legend(frameon=True)
-                ax_sz.grid(True, linestyle=":", alpha=0.6)
-
+                _plot_mode_series(ax_cnt, lambda r: r.get("pruned_gaussians"))
+                _plot_mode_series(ax_sz, lambda r: r.get("pruned_size_mb"))
+                _finalize_axis(ax_cnt, "VRAM Constraint (GB)", "Pruned Gaussians (Count)", f"{sys_name} - Pruned Gaussians Count ({seq})")
+                _finalize_axis(ax_sz, "VRAM Constraint (GB)", "Pruned Memory Footprint (MB)", f"{sys_name} - Pruned VRAM Footprint ({seq})")
                 plt.tight_layout()
                 fig.savefig(os.path.join(plots_dir, f"{sys_name}_{seq}_pruning_comparison.png"), dpi=150)
                 plt.close(fig)
 
                 # Plot Final Map Size (# Gaussians & Bits) vs Limit
                 fig, (ax_fcnt, ax_fbits) = plt.subplots(1, 2, figsize=(14.5, 5))
-                for m_idx, (mode_key, mode_label, color, _) in enumerate(active_styles):
-                    offset = (m_idx - (n_modes - 1) / 2.0) * bar_width
-                    f_cnt_vals = [
-                        next((r["final_gaussians"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("final_gaussians") is not None), 0)
-                        for lim in limits
-                    ]
-                    f_bits_vals = [
-                        next((r["final_map_bits"] for r in subset if r["memory_mode"] == mode_key and r["vram_limit_gb"] == lim and r.get("final_map_bits") is not None), 0)
-                        for lim in limits
-                    ]
-                    ax_fcnt.bar(x + offset, f_cnt_vals, bar_width, label=mode_label, color=color)
-                    ax_fbits.bar(x + offset, f_bits_vals, bar_width, label=mode_label, color=color)
+                _plot_mode_series(ax_fcnt, lambda r: r.get("final_gaussians"))
+                _plot_mode_series(ax_fbits, lambda r: r.get("final_map_bits"))
 
                 none_fcnt = next((r["final_gaussians"] for r in subset if r["memory_mode"] == "none" and r.get("final_gaussians") is not None), None)
                 if none_fcnt is not None:
@@ -1276,25 +1273,47 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
                 if none_fbits is not None:
                     ax_fbits.axhline(none_fbits, color="#d62728", linestyle="--", label=f"Unconstrained Baseline ({none_fbits:,} bits)")
 
-                ax_fcnt.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
-                ax_fcnt.set_ylabel("Final Map Size (# Gaussians)", fontsize=11, fontweight="bold")
-                ax_fcnt.set_title(f"{sys_name} - Final Map Gaussians ({seq})", fontsize=12, fontweight="bold")
-                ax_fcnt.set_xticks(x)
-                ax_fcnt.set_xticklabels([f"{l} GB" for l in limits])
-                ax_fcnt.legend(frameon=True)
-                ax_fcnt.grid(True, linestyle=":", alpha=0.6)
-
-                ax_fbits.set_xlabel("VRAM Constraint (GB)", fontsize=11, fontweight="bold")
-                ax_fbits.set_ylabel("Final Map Size (Bits)", fontsize=11, fontweight="bold")
-                ax_fbits.set_title(f"{sys_name} - Final Map Size in Bits ({seq})", fontsize=12, fontweight="bold")
-                ax_fbits.set_xticks(x)
-                ax_fbits.set_xticklabels([f"{l} GB" for l in limits])
+                _finalize_axis(ax_fcnt, "VRAM Constraint (GB)", "Final Map Size (# Gaussians)", f"{sys_name} - Final Map Gaussians ({seq})")
                 ax_fbits.ticklabel_format(axis="y", style="scientific", scilimits=(6, 6))
-                ax_fbits.legend(frameon=True)
-                ax_fbits.grid(True, linestyle=":", alpha=0.6)
+                _finalize_axis(ax_fbits, "VRAM Constraint (GB)", "Final Map Size (Bits)", f"{sys_name} - Final Map Size in Bits ({seq})")
 
                 plt.tight_layout()
                 fig.savefig(os.path.join(plots_dir, f"{sys_name}_{seq}_final_map_size_comparison.png"), dpi=150)
+                plt.close(fig)
+
+                # Plot Final Map Size (MB) vs FPS Throughput across sweeps
+                fig, ax = plt.subplots(figsize=(8.5, 5))
+                has_map_fps = False
+                for mode_key, mode_label, color, fmt in active_styles:
+                    mode_rows = [
+                        r for r in subset
+                        if r.get("memory_mode") == mode_key
+                        and r.get("final_map_bits") is not None
+                        and r.get("fps") is not None
+                    ]
+                    mode_rows.sort(key=lambda r: (
+                        r.get("vram_limit_gb") if r.get("vram_limit_gb") is not None else float("inf"),
+                        float(r["final_map_bits"]),
+                    ))
+                    if mode_rows:
+                        xs = [float(r["final_map_bits"]) / (8.0 * (1024.0 ** 2)) for r in mode_rows]
+                        ys = [float(r["fps"]) for r in mode_rows]
+                        ax.plot(xs, ys, fmt, label=mode_label, color=color, linewidth=2)
+                        label_offsets = {"custom": (5, 6), "mlp": (5, -12), "upstream": (6, 4)}
+                        dx, dy = label_offsets.get(mode_key, (5, 5))
+                        for x_val, y_val, r in zip(xs, ys, mode_rows):
+                            lim_lbl = f"{r['vram_limit_gb']}GB" if r.get("vram_limit_gb") is not None else "unlim"
+                            ax.annotate(lim_lbl, (x_val, y_val), textcoords="offset points", xytext=(dx, dy), fontsize=8, color=color)
+                        has_map_fps = True
+                if has_map_fps:
+                    _finalize_axis(
+                        ax,
+                        "Final Map Size (MB)",
+                        "Throughput (Online FPS)",
+                        f"{sys_name} - Final Map Size vs FPS Throughput ({seq})",
+                    )
+                    plt.tight_layout()
+                    fig.savefig(os.path.join(plots_dir, f"{sys_name}_{seq}_map_size_vs_fps_comparison.png"), dpi=150)
                 plt.close(fig)
 
     except Exception as e:
@@ -1317,7 +1336,15 @@ def main():
     parser.add_argument("--vram-limits-gb", "--vram-limit-gb", dest="vram_limits_gb", type=str, default=None,
                         help="VRAM constraints in GB: comma-separated list e.g. '1.0,2.0,4.0,8.0'. Default uses script CONFIG.")
     parser.add_argument("--map-limit-mb", type=float, default=None,
-                        help="Explicit Gaussian map memory budget in MB (prunes when incoming + map > limit).")
+                        help="Explicit Gaussian map memory budget in MB (overrides --map-limit-scale).")
+    parser.add_argument("--map-limit-scale", type=float, default=None,
+                        help=f"Scale factor of net VRAM for map cap: max(scale * max(0, VRAM - overhead), min_mbits) (default {DEFAULT_MAP_LIMIT_SCALE}; <=0 disables).")
+    parser.add_argument("--min-map-limit-mbits", type=float, default=None,
+                        help=f"Minimum map memory budget floor in Mbits when scaling from VRAM limit (default {DEFAULT_MIN_MAP_LIMIT_MBITS}).")
+    parser.add_argument("--base-vram-overhead-mb", type=float, default=None,
+                        help=f"Fixed runtime VRAM overhead (MB) subtracted before scaling map cap (default {DEFAULT_BASE_VRAM_OVERHEAD_MB}).")
+    parser.add_argument("--map-low-watermark", type=float, default=None,
+                        help=f"Hysteresis low watermark fraction when map pruning triggers (default {DEFAULT_MAP_LOW_WATERMARK_FRACTION}).")
     parser.add_argument("--single-thread", action="store_true", default=None,
                         help="Force deterministic single-thread mapping schedule in MonoGS for fair policy comparisons.")
     parser.add_argument("--none-per-limit", action="store_true", default=None,
@@ -1402,6 +1429,10 @@ def main():
     max_frames = args.max_frames if args.max_frames is not None else DEFAULT_MAX_FRAMES
     python_exe = args.python_exe if args.python_exe else DEFAULT_PYTHON_EXE
     map_limit_mb = args.map_limit_mb if args.map_limit_mb is not None else DEFAULT_MAP_LIMIT_MB
+    map_limit_scale = args.map_limit_scale if args.map_limit_scale is not None else DEFAULT_MAP_LIMIT_SCALE
+    min_map_limit_mbits = args.min_map_limit_mbits if args.min_map_limit_mbits is not None else DEFAULT_MIN_MAP_LIMIT_MBITS
+    base_overhead_mb = args.base_vram_overhead_mb if args.base_vram_overhead_mb is not None else DEFAULT_BASE_VRAM_OVERHEAD_MB
+    map_low_watermark = args.map_low_watermark if args.map_low_watermark is not None else DEFAULT_MAP_LOW_WATERMARK_FRACTION
     single_thread = args.single_thread if args.single_thread is not None else DEFAULT_SINGLE_THREAD
     mlp_model_path = args.mlp_model_path if args.mlp_model_path is not None else DEFAULT_MLP_MODEL_PATH
     resolved_mlp_path = os.path.abspath(
@@ -1449,7 +1480,22 @@ def main():
     print("\nPlanned Experiment Matrix:")
     for idx, (s, d, m, l) in enumerate(plan, 1):
         l_str = f"{l} GB" if l is not None else "Unconstrained"
-        print(f"  [{idx:02d}/{len(plan):02d}] System: {s:<8} | Dataset: {d:<10} | Mode: {m:<8} | Bound: {l_str}")
+        if m in ("custom", "mlp"):
+            eff_map_mb = compute_scaled_map_limit_mb(
+                l,
+                map_limit_scale=map_limit_scale,
+                min_map_limit_mbits=min_map_limit_mbits,
+                explicit_map_limit_mb=map_limit_mb,
+                base_overhead_mb=base_overhead_mb,
+            )
+            cap_str = (
+                f" | MapCap: {eff_map_mb:.2f} MB ({eff_map_mb * 8 * (1024 ** 2) / 1e6:.1f} Mbits, low={map_low_watermark:.2f})"
+                if eff_map_mb is not None
+                else " | MapCap: VRAM-only"
+            )
+        else:
+            cap_str = ""
+        print(f"  [{idx:02d}/{len(plan):02d}] System: {s:<8} | Dataset: {d:<10} | Mode: {m:<8} | Bound: {l_str}{cap_str}")
     print("=" * 78 + "\n")
 
     if args.dry_run:
@@ -1491,6 +1537,17 @@ def main():
         sub_out = os.path.join(run_output_root, sub_dir_name)
 
         print(f"\n>>> Running [{idx}/{len(plan)}]: {sub_dir_name} <<<")
+        run_map_limit_mb = (
+            compute_scaled_map_limit_mb(
+                limit,
+                map_limit_scale=map_limit_scale,
+                min_map_limit_mbits=min_map_limit_mbits,
+                explicit_map_limit_mb=map_limit_mb,
+                base_overhead_mb=base_overhead_mb,
+            )
+            if mode in ("custom", "mlp")
+            else None
+        )
         cfg_info = setup_experiment_config(
             system=sys_name,
             dataset_key=ds_key,
@@ -1504,7 +1561,14 @@ def main():
             seed=seed,
             max_frames=max_frames,
             custom_python_exe=python_exe,
-            map_limit_mb=map_limit_mb,
+            map_limit_mb=run_map_limit_mb,
+            map_limit_scale=map_limit_scale,
+            min_map_limit_mbits=min_map_limit_mbits,
+            base_overhead_mb=base_overhead_mb,
+            map_low_watermark_fraction=map_low_watermark,
+            min_opacity_threshold=DEFAULT_CUSTOM_MIN_OPACITY,
+            densify_min_opacity=DEFAULT_CUSTOM_DENSIFY_MIN_OPACITY,
+            min_opacity_age_frames=DEFAULT_CUSTOM_MIN_OPACITY_AGE_FRAMES,
             single_thread=single_thread,
             mlp_model_path=resolved_mlp_path,
         )

@@ -460,6 +460,8 @@ def main():
     parser.add_argument("--validate-segment", type=str, default=None,
                         help="Validation segment spec 'dataset:start:end[:name]'.")
     parser.add_argument("--validation-vram-gb", type=float, default=DEFAULT_VALIDATION_VRAM_GB)
+    parser.add_argument("--min-opacity-filter", type=float, default=0.1,
+                        help="Pre-filter training rows to opacity >= threshold to match live post-opacity eviction (<=0 disables).")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--python-exe", type=str, default=DEFAULT_PYTHON_EXE)
 
@@ -518,6 +520,7 @@ def main():
             max_samples_per_snapshot=args.max_samples_per_snapshot,
             target_transform=args.target_transform,
             seed=args.seed,
+            min_opacity_filter=args.min_opacity_filter,
         )
         analysis_result = train_and_analyze_surrogates(
             dataset=dataset,

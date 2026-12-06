@@ -51,6 +51,7 @@ DEFAULT_MLP_EPOCHS = 16
 
 DEFAULT_ATTR_SAMPLES = 2048
 DEFAULT_SHAP_PERMUTATIONS = 40
+DEFAULT_MIN_OPACITY_FILTER = 0.1
 DEFAULT_SEED = 42
 # ==============================================================================
 
@@ -99,6 +100,8 @@ def main():
     parser.add_argument("--mlp-epochs", type=int, default=DEFAULT_MLP_EPOCHS)
     parser.add_argument("--attr-samples", type=int, default=DEFAULT_ATTR_SAMPLES)
     parser.add_argument("--shap-permutations", type=int, default=DEFAULT_SHAP_PERMUTATIONS)
+    parser.add_argument("--min-opacity-filter", type=float, default=DEFAULT_MIN_OPACITY_FILTER,
+                        help="Pre-filter training rows to opacity >= threshold to match live post-opacity eviction (<=0 disables).")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--device", type=str, default=None, help="Override compute device ('cuda' or 'cpu').")
 
@@ -128,6 +131,7 @@ def main():
         target_transform=args.target_transform,
         default_vram_limit_gb=args.default_vram_limit_gb,
         seed=args.seed,
+        min_opacity_filter=args.min_opacity_filter,
     )
     print(
         f"[Dataset] Loaded {len(dataset.snapshot_metadata)} snapshots, "
