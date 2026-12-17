@@ -1,0 +1,27 @@
+{
+  "revision": "60944554a341aa8bb71b81579d3c618e1328cba6",
+  "checkpoint_sha256": "0640cde469bb725c9d5f339f09800a2923cb0734da860266700a8b18fe7b5247",
+  "scenes": [
+    "fr1_desk"
+  ],
+  "seeds": [
+    0
+  ],
+  "modes": [
+    "custom",
+    "mlp"
+  ],
+  "budgets_gib": [
+    0.5
+  ],
+  "max_frames": 100,
+  "online_trials": 2,
+  "revision_note": "HEAD was the original base with uncommitted remediation changes at smoke time",
+  "runner_exit_codes": {
+    "0": 1
+  },
+  "error": "ModuleNotFoundError: No module named 'torch'",
+  "started_slam_runs": 0,
+  "completed_runs": 0,
+  "measured_metrics": false
+}

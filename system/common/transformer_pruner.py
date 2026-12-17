@@ -409,11 +409,13 @@ def load_distilled_mlp(
     if not os.path.exists(model_path):
         raise FileNotFoundError(f"Distilled MLP model file not found: {model_path}")
     payload = torch.load(model_path, map_location="cpu")
-    model = DistilledPruningMLP(
-        feature_names=payload["feature_names"],
-        hidden_dim=int(payload.get("hidden_dim", 64)),
-        z_clip=float(payload.get("z_clip", 4.5)),
-    )
+    # Loading frozen weights must not advance the SLAM process's CPU RNG.
+    with torch.random.fork_rng(devices=[]):
+        model = DistilledPruningMLP(
+            feature_names=payload["feature_names"],
+            hidden_dim=int(payload.get("hidden_dim", 64)),
+            z_clip=float(payload.get("z_clip", 4.5)),
+        )
     model.load_state_dict(payload["state_dict"])
     model.eval()
     if device is not None:

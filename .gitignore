@@ -16,9 +16,6 @@ data/
 *.7z
 # Common SLAM sequence folders
 rgbd_dataset_*
-replica/
-euroc/
-tum/
 
 # ------------------------------------------------------------------------------
 # Benchmark Results, Experiment Logs & Outputs

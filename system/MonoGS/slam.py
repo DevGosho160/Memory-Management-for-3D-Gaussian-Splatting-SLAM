@@ -213,6 +213,7 @@ class SLAM:
                 with open(os.path.join(self.save_dir, "online_summary.json"), "w", encoding="utf-8") as file:
                     json.dump({
                         "frames": N_frames,
+                        "expected_frames": len(self.dataset),
                         "online_runtime_s": start.elapsed_time(end) * 0.001,
                         "online_fps": FPS,
                         "parent_cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(),
@@ -222,6 +223,10 @@ class SLAM:
                     }, file, indent=2)
 
             if self.eval_rendering:
+                evaluation = self.config.get("Evaluation", {})
+                rendering_ids = evaluation.get("rendering_ids")
+                if "rendering_stride" in evaluation:
+                    rendering_ids = list(range(0, len(self.dataset), evaluation["rendering_stride"]))
                 # Release BackEnd GPU context/IPC blocks before post-run eval when color_refinement is off
                 if not self.config["Results"].get("color_refinement", True):
                     _shutdown_workers(force_terminate=False)
@@ -250,7 +255,7 @@ class SLAM:
                     self.background,
                     kf_indices=kf_indices,
                     iteration="before_opt",
-                    rendering_ids=self.config.get("Evaluation", {}).get("rendering_ids"),
+                    rendering_ids=rendering_ids,
                 )
                 columns = ["tag", "psnr", "ssim", "lpips", "RMSE ATE", "FPS"]
                 metrics_table = wandb.Table(columns=columns)

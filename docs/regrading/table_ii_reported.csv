@@ -1,0 +1,5 @@
+model,r2,spearman,bottom20_recall,top20_preservation
+uniform,,0.1486,0.190,0.899
+ridge,0.2340,0.4165,0.235,0.960
+ft_transformer,0.2792,0.5404,0.340,0.985
+distilled_mlp,0.2485,0.5404,0.350,0.984

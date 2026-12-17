@@ -1,0 +1,60 @@
+{
+  "scope": "descriptive arithmetic from rounded published values, one trial per cell",
+  "mlp_minus_linear": {
+    "0.25": {
+      "psnr_db": 0.16,
+      "ssim": 0.004,
+      "lpips": -0.01,
+      "peak_allocated_mib": 5.5,
+      "final_gaussians": 344.0,
+      "online_fps": 0.0,
+      "ate_mm": 0.3
+    },
+    "0.50": {
+      "psnr_db": -0.56,
+      "ssim": -0.004,
+      "lpips": 0.003,
+      "peak_allocated_mib": -15.0,
+      "final_gaussians": -652.0,
+      "online_fps": 0.0,
+      "ate_mm": -0.4
+    },
+    "1.00": {
+      "psnr_db": 0.03,
+      "ssim": -0.001,
+      "lpips": 0.002,
+      "peak_allocated_mib": -0.9,
+      "final_gaussians": 2932.0,
+      "online_fps": 0.0,
+      "ate_mm": 0.0
+    }
+  },
+  "bundle_vs_reported_upstream_1_gib": {
+    "custom": {
+      "psnr_gain_db": 1.0,
+      "peak_allocated_reduction_pct": 27.73,
+      "lpips_reduction_pct": 17.23,
+      "fps_change_pct": -31.58,
+      "final_row_ratio": 6.96,
+      "ate_delta_mm": 0.4
+    },
+    "mlp": {
+      "psnr_gain_db": 1.03,
+      "peak_allocated_reduction_pct": 27.89,
+      "lpips_reduction_pct": 16.62,
+      "fps_change_pct": -31.58,
+      "final_row_ratio": 7.07,
+      "ate_delta_mm": 0.4
+    }
+  },
+  "opacity_prefilter_share_of_two_phase_evictions_pct": {
+    "0.25": {
+      "custom": 55.04,
+      "mlp": 60.2
+    },
+    "0.50": {
+      "custom": 67.57,
+      "mlp": 68.71
+    }
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "commit": "12d6b91533b88fe8754a015911848b2fa8c0deaa",
+  "files": {
+    "benchmark_results/fr1_desk_Opacity_1.0GB/online_summary.json": {
+      "blob_sha": "95b0ca23ca9d5e49a9502b4d035673504cc972fd",
+      "data": {
+        "frames": 592,
+        "online_runtime_s": 1465.76875,
+        "online_fps": 0.40388362761861313,
+        "parent_cuda_peak_allocated_bytes": 554657792,
+        "parent_cuda_peak_reserved_bytes": 635437056,
+        "final_gaussian_count": 29214,
+        "retained_keyframes": 108
+      }
+    },
+    "benchmark_results/fr1_desk_Opacity_1.0GB/plot/stats_final.json": {
+      "blob_sha": "2b805550234ab1d2b80b6065a03d075502f1dd88",
+      "data": {
+        "rmse": 0.01482829748876707,
+        "mean": 0.012519871150577976,
+        "median": 0.0110526651387193,
+        "std": 0.007945516521177282,
+        "min": 0.0017215805175808958,
+        "max": 0.048931474721029926,
+        "sse": 0.023746867892860585
+      }
+    },
+    "benchmark_results/fr2_xyz_Opacity_1.0GB/online_summary.json": {
+      "blob_sha": "a6770240777cf7e3ecc99f520342b8a0d9db6dcc",
+      "data": {
+        "frames": 3397,
+        "online_runtime_s": 2109.4255,
+        "online_fps": 1.6103910756743958,
+        "parent_cuda_peak_allocated_bytes": 464801792,
+        "parent_cuda_peak_reserved_bytes": 543162368,
+        "final_gaussian_count": 29491,
+        "retained_keyframes": 89
+      }
+    },
+    "benchmark_results/fr2_xyz_Opacity_1.0GB/plot/stats_final.json": {
+      "blob_sha": "a91544fba0b53fbac8323c075176d3165a0cd949",
+      "data": {
+        "rmse": 0.01237997708034972,
+        "mean": 0.01082325828026557,
+        "median": 0.010300331247919316,
+        "std": 0.006010067612651893,
+        "min": 0.0005339990641481501,
+        "max": 0.02915463549148869,
+        "sse": 0.013640481093388612
+      }
+    },
+    "benchmark_results/fr1_desk_Density_1.0GB/online_summary.json": {
+      "blob_sha": "4fa4d53d5ab48dd6a7c3a37cc1d33837aa042205",
+      "data": {
+        "frames": 592,
+        "online_runtime_s": 1417.145375,
+        "online_fps": 0.41774119327736575,
+        "parent_cuda_peak_allocated_bytes": 520291840,
+        "parent_cuda_peak_reserved_bytes": 603979776,
+        "final_gaussian_count": 29694,
+        "retained_keyframes": 108
+      }
+    },
+    "benchmark_results/fr1_desk_Density_1.0GB/plot/stats_final.json": {
+      "blob_sha": "ce194fe1c7254b3c7ce0dd64ca926bd926fae36f",
+      "data": {
+        "rmse": 0.015461412034602306,
+        "mean": 0.01314754883702661,
+        "median": 0.011355057258195966,
+        "std": 0.008136167505757566,
+        "min": 0.0009305849960271282,
+        "max": 0.050856034042302725,
+        "sse": 0.025817968307204463
+      }
+    }
+  },
+  "scope": "Earlier committed October TUM pilot metrics. These are distinct from December Table III.",
+  "partial_paths": [
+    "benchmark_results/fr3_office_Opacity_1.0GB",
+    "benchmark_results/fr1_desk_Opacity_NoneGB"
+  ]
+}

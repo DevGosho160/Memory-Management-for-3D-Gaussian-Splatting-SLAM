@@ -593,3 +593,18 @@ Next three actions:
 2. Run SGS-SLAM parity benchmarks (`--system SGS-SLAM --pruning-modes custom,mlp,upstream`) across `0.25, 0.5, 1.0 GB`.
 3. Clean up intermediate LaTeX build artifacts (`main.aux`, `main.log`, `main.out`) if desired before final submission/commit.
 
+
+
+## 2026-12-17 P2 submission remediation
+
+- Audited the actual final submission identified by `60944554a341aa8bb71b81579d3c618e1328cba6`, independent of the older local Replica branch. Created local `regrading/remediation` from the verified shallow submission base. The original checkout and remote were preserved.
+- New assets are the root README, `REGRADING_SUMMARY.md`, `docs/regrading/`, restored configs, and paired online/offline entry points. Body of evidence is in `docs/regrading/AUDIT.md` and `REPORT_ADDENDUM.md`. Original PDF, deck and student checkpoint remain at their submission paths.
+- Added explicit runner seeds, fixed evaluation IDs and validated aggregation, transport-only arm, config persistence, and clearer failure handling. A NumPy CPU rerun verified the older Replica visibility ranking. A generated-launcher check, three TUM config loads, two unit tests and numerical cross-checks passed.
+- The CUDA smoke was blocked before SLAM startup. Native Python lacked PyTorch and session WSL launch returned access denied. The TUM data and original raw December job traces/Taylor snapshots were absent from the audited locations. No new online results exist as of this handoff.
+- Decision. Keep the paper's rendering/memory observation attached to the system bundle and treat linear vs MLP online differences as exploratory. At 1 GiB, the original report records zero second-stage scoring events. Keep older Replica evidence scoped to its different model and target.
+
+Next actions
+
+1. Validate the full environment, CUDA extensions and data hashes on the intended Linux host, then complete the shared-condition short smoke and measure cost for one full run.
+2. Run the active-budget, two-scene, three-seed MLP/linear batch. Record failures and pair only completed trials with matching evaluation IDs.
+3. Run paired reference/transport-only/custom arms and recover the original raw files from the original run machine if still available. Review the results and remaining scope before sharing with the instructor.

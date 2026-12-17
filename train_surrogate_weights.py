@@ -103,8 +103,8 @@ def _run_monogs_worker(
     seq_folder = TUM_SEQUENCES.get(dataset_key, dataset_key)
     dataset_path = os.path.abspath(os.path.join(REPO_ROOT, "datasets", "tum", seq_folder))
     base_cfg_path = os.path.abspath(os.path.join(REPO_ROOT, "system", "MonoGS", "configs", "rgbd", "tum", f"{dataset_key}.yaml"))
-    if not os.path.exists(base_cfg_path):
-        base_cfg_path = os.path.abspath(os.path.join(REPO_ROOT, "system", "MonoGS", "configs", "rgbd", "tum", "fr1_desk.yaml"))
+    if not os.path.isfile(base_cfg_path):
+        raise FileNotFoundError(f"Missing MonoGS sequence config: {base_cfg_path}")
 
     repo_esc = REPO_ROOT.replace("\\", "/")
     out_esc = os.path.abspath(run_dir).replace("\\", "/")
@@ -118,6 +118,9 @@ import sys
 import json
 import time
 import traceback
+import random
+import numpy as np
+import open3d as o3d
 import torch
 import torch.multiprocessing as mp
 
@@ -153,7 +156,12 @@ if __name__ == "__main__":
     config["Results"]["eval_rendering"] = {bool(eval_rendering)}
     config["Results"]["use_wandb"] = False
     config["Results"]["color_refinement"] = False
-    config.setdefault("Experiment", {{}})["seed"] = {int(seed)}
+    seed = {int(seed)}
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    o3d.utility.random.seed(seed)
+    config.setdefault("Experiment", {{}})["seed"] = seed
 
     config["Dataset"]["dataset_path"] = "{ds_esc}"
     config["Dataset"]["start_frame"] = {int(start_frame)}
@@ -240,7 +248,7 @@ if __name__ == "__main__":
         "vram_limit_gb": vram_limit_gb,
         "returncode": proc.returncode,
         "wall_time_s": round(elapsed_s, 2),
-        "status": "Success" if proc.returncode == 0 else f"Failed ({proc.returncode})",
+        "status": "Missing worker status" if proc.returncode == 0 else f"Failed ({proc.returncode})",
         "ate_rmse_m": None,
         "psnr": None,
         "ssim": None,
@@ -258,8 +266,10 @@ if __name__ == "__main__":
                 ws = json.load(f)
                 if ws.get("status") == "OOM_Crash":
                     res["status"] = "OOM_Crash"
-                elif ws.get("status") == "completed":
+                elif ws.get("status") == "completed" and proc.returncode == 0:
                     res["status"] = "Success"
+                elif ws.get("status") == "Failed":
+                    res["status"] = "Failed"
         except Exception:
             pass
 
@@ -509,6 +519,8 @@ def main():
         os.makedirs(out_root, exist_ok=True)
         with open(os.path.join(out_root, "collection_summary.json"), "w", encoding="utf-8") as f:
             json.dump(collect_results, f, indent=2)
+        if any(run["status"] != "Success" for run in collect_results):
+            raise SystemExit("Snapshot collection failed. See collection_summary.json and worker logs.")
 
     # 2. Offline Surrogate Regression & Contribution Analysis
     weights_file = os.path.join(out_root, "surrogate_weights.json")
