@@ -18,7 +18,7 @@ EDITS = {
         454: ("System gains use the reported fork baseline. Scorer gains use the linear arm.",),
     },
     21: {529: ("Offline Taylor ranking improves with the student",)},
-    22: {536: ("ATE differs by at most 0.4 mm between scorers",)},
+    22: {536: ("Reported ATE differs by less than 1 mm",)},
     23: {543: ("The PSNR difference reverses with budget",)},
     24: {550: ("1 GiB throughput falls from 0.38 to 0.26 FPS",)},
     25: {557: ("1 GiB peak process allocation falls about 28%",)},
