@@ -21,8 +21,6 @@ class FrontEnd(mp.Process):
     def __init__(self, config):
         super().__init__()
         self.config = config
-        self.optimize_memory_transport = (config.get("optimize_memory_transport", False)
-                                          or config.get("use_custom_memory_controller", False))
         self.background = None
         self.pipeline_params = None
         self.frontend_queue = None
@@ -396,7 +394,7 @@ class FrontEnd(mp.Process):
 
     def _cleanup_acknowledged_keyframes(self):
         """Frees dead RGB/grad_mask CUDA tensors on keyframes already received by BackEnd."""
-        if not self.optimize_memory_transport:
+        if not self.config.get("use_custom_memory_controller", False):
             return
         cleaned_any = False
         for kf_id in self.kf_indices:
@@ -662,7 +660,7 @@ class FrontEnd(mp.Process):
                 elif data[0] == "stop":
                     Log("Frontend Stopped.")
                     break
-                if self.optimize_memory_transport:
+                if self.config.get("use_custom_memory_controller", False):
                     del data
                     if cur_frame_idx % 5 == 0 and hasattr(torch.cuda, "ipc_collect"):
                         torch.cuda.ipc_collect()

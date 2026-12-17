@@ -115,10 +115,6 @@ class BackEnd(mp.Process):
             mm_mode in ("custom", "mlp")
             or self.config.get("use_custom_memory_controller", False)
         )
-        self.optimize_memory_transport = (
-            (self.use_custom_mm and not self.disable_memory_management)
-            or self.config.get("optimize_memory_transport", False)
-        )
         vram_limit_gb = (
             mm_cfg.get("vram_limit_gb")
             or self.retention_config.get("memory_limit_gb")
@@ -178,7 +174,7 @@ class BackEnd(mp.Process):
             mlp_model = None
             if mm_mode == "mlp":
                 mlp_path = mm_cfg.get("mlp_model_path") or os.path.join(repo_root, "models", "distilled_pruner_mlp.pt")
-                mlp_model, _ = load_distilled_mlp(mlp_path, device="cpu")
+                mlp_model, _ = load_distilled_mlp(mlp_path, device=self.device)
                 print(f"[BackEnd] Loaded distilled 2-layer MLP pruner: {mlp_path}", flush=True)
             self.multi_heuristic_pruner = MultiHeuristicPruner(
                 weights=weights,
@@ -1015,7 +1011,7 @@ class BackEnd(mp.Process):
                 loss_mapping.backward()
 
             # Offload random viewpoints back to CPU if memory constrained
-            if self.bitwise_controller is not None or self.config.get("optimize_memory_transport", False):
+            if self.bitwise_controller is not None:
                 for vp in random_cams:
                     if hasattr(vp, "original_image") and isinstance(vp.original_image, torch.Tensor) and vp.original_image.is_cuda:
                         vp.original_image = vp.original_image.cpu()
@@ -1180,7 +1176,8 @@ class BackEnd(mp.Process):
         if tag is None:
             tag = "sync_backend"
         if (
-            self.optimize_memory_transport
+            self.use_custom_mm
+            and not self.disable_memory_management
             and tag == "sync_backend"
             and not self.frontend_queue.empty()
         ):
@@ -1207,7 +1204,7 @@ class BackEnd(mp.Process):
         saved_opt = self.gaussians.optimizer
         saved_grad_accum = self.gaussians.xyz_gradient_accum
         saved_denom = self.gaussians.denom
-        if self.optimize_memory_transport:
+        if self.use_custom_mm and not self.disable_memory_management:
             if torch.cuda.is_available() and hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()
             self.gaussians.optimizer = None
@@ -1358,7 +1355,7 @@ class BackEnd(mp.Process):
                     self.add_next_kf(cur_frame_idx, viewpoint, depth_map=depth_map)
 
                     # When memory is constrained, offload viewpoints not in current_window to CPU
-                    if self.bitwise_controller is not None or self.config.get("optimize_memory_transport", False):
+                    if self.bitwise_controller is not None:
                         curr_set = set(self.current_window)
                         for kf_id, vp in self.viewpoints.items():
                             if kf_id not in curr_set:

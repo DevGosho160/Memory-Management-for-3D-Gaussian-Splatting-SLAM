@@ -608,3 +608,11 @@ Next actions
 1. Validate the full environment, CUDA extensions and data hashes on the intended Linux host, then complete the shared-condition short smoke and measure cost for one full run.
 2. Run the active-budget, two-scene, three-seed MLP/linear batch. Record failures and pair only completed trials with matching evaluation IDs.
 3. Run paired reference/transport-only/custom arms and recover the original raw files from the original run machine if still available. Review the results and remaining scope before sharing with the instructor.
+
+
+## 2026-12-17 scoped review supplement
+
+- Continued on `regrading/remediation` after `8d1f8d7`. The current tree preserves the submitted runtime and training source, restores the YAML files and retains the previous wider scaffolding only in Git history.
+- Added a verified six-trace October TUM summary, earlier Replica pilot and paired fixed-pose evidence tables, a targeted slide-edit script, and a short English re-evaluation email. See `docs/regrading/CHANGELOG.md`.
+- Updated the review README, investigator response table, source audit and validation matrix. CPU/config/archive checks ran. No training or GPU trial was started in this follow-up.
+- Remaining review actions are to share the evidence summary and selected attachments only with explicit approval, present the slimmed deck if the instructor requests a walkthrough, and use the documented optional replay only on a functional CUDA host if further validation is requested.

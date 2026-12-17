@@ -1,0 +1,89 @@
+{
+  "source_commit": "12d6b91533b88fe8754a015911848b2fa8c0deaa",
+  "runs": {
+    "fr1_desk_Opacity_1.0GB": {
+      "backend": {
+        "path": "benchmark_results/fr1_desk_Opacity_1.0GB/telemetry_backend_595692.csv",
+        "git_blob_sha": "cbfc92d238cd5c61b25f3b0ba82767a8e4edf1bf",
+        "sample_count": 17651,
+        "max_gaussian_count": 36493,
+        "peak_allocated_bytes": 504410624,
+        "peak_reserved_bytes": 572522496,
+        "max_frame_idx": 578,
+        "last_event": "backend_stop",
+        "last_frame_idx": 578,
+        "last_gaussian_count": 29214,
+        "completion_events": 1
+      },
+      "frontend": {
+        "path": "benchmark_results/fr1_desk_Opacity_1.0GB/telemetry_frontend_591624.csv",
+        "git_blob_sha": "fe689a975751f6a71c4a8fbb771194479a5e5724",
+        "sample_count": 1183,
+        "max_gaussian_count": 35028,
+        "peak_allocated_bytes": 554657792,
+        "peak_reserved_bytes": 635437056,
+        "max_frame_idx": 592,
+        "last_event": "frontend_complete",
+        "last_frame_idx": 592,
+        "last_gaussian_count": 29214,
+        "completion_events": 1
+      }
+    },
+    "fr2_xyz_Opacity_1.0GB": {
+      "backend": {
+        "path": "benchmark_results/fr2_xyz_Opacity_1.0GB/telemetry_backend_560604.csv",
+        "git_blob_sha": "e15861da60cacc6de0d2f75818cec680be36c5db",
+        "sample_count": 14706,
+        "max_gaussian_count": 34922,
+        "peak_allocated_bytes": 627561984,
+        "peak_reserved_bytes": 700448768,
+        "max_frame_idx": 3181,
+        "last_event": "backend_stop",
+        "last_frame_idx": 3181,
+        "last_gaussian_count": 29491,
+        "completion_events": 1
+      },
+      "frontend": {
+        "path": "benchmark_results/fr2_xyz_Opacity_1.0GB/telemetry_frontend_603900.csv",
+        "git_blob_sha": "656b2bc7b5ed8a0964c809348d643ecdc492cb4d",
+        "sample_count": 6793,
+        "max_gaussian_count": 32956,
+        "peak_allocated_bytes": 464801792,
+        "peak_reserved_bytes": 543162368,
+        "max_frame_idx": 3397,
+        "last_event": "frontend_complete",
+        "last_frame_idx": 3397,
+        "last_gaussian_count": 29491,
+        "completion_events": 1
+      }
+    },
+    "fr3_office_Opacity_1.0GB": {
+      "backend": {
+        "path": "benchmark_results/fr3_office_Opacity_1.0GB/telemetry_backend_609740.csv",
+        "git_blob_sha": "4e07800e9872fd34f5e78c4ae3fc6245ed026f87",
+        "sample_count": 12335,
+        "max_gaussian_count": 36692,
+        "peak_allocated_bytes": 563423232,
+        "peak_reserved_bytes": 629145600,
+        "max_frame_idx": 799,
+        "last_event": "map_iteration",
+        "last_frame_idx": 799,
+        "last_gaussian_count": 36692,
+        "completion_events": 0
+      },
+      "frontend": {
+        "path": "benchmark_results/fr3_office_Opacity_1.0GB/telemetry_frontend_612464.csv",
+        "git_blob_sha": "fd0cc47ba82621a2def6036ae8bef756fb857f42",
+        "sample_count": 1598,
+        "max_gaussian_count": 34692,
+        "peak_allocated_bytes": 399049728,
+        "peak_reserved_bytes": 463470592,
+        "max_frame_idx": 799,
+        "last_event": "frontend_frame",
+        "last_frame_idx": 799,
+        "last_gaussian_count": 34692,
+        "completion_events": 0
+      }
+    }
+  }
+}

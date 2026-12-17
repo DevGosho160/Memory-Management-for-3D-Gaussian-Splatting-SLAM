@@ -1,28 +1,15 @@
-# Remediation validation
+# Review validation
 
-Executed on 2026-12-17.
-
-| Check | Observed outcome |
+| Command or material | Status |
 |---|---|
-| Submission provenance | The ZIP comment and independently rebuilt Git tree matched remote `60944554a341aa8bb71b81579d3c618e1328cba6` and tree `522c75773329d1651fcb09184b7df8c2d9e27ec7`. The remediation checkout uses that actual commit as its shallow base |
-| Config resolution | The actual MonoGS loader opened all three restored RGB-D TUM configs and inherited their shared base. Checked sensor type, 5000 depth scale, 0.7 reference threshold and 150 mapping iterations |
-| Python launchers | Core sources and generated MonoGS launchers for `reference`, `infrastructure`, `upstream`, `custom` and `mlp` compiled. The generated Taylor collection worker compiled. A subprocess test stub confirmed deterministic seed statements, fixed IDs, resolved config output, and failure propagation. These checks exercise generated source without CUDA |
-| Paired summary | Both standard-library tests passed. They cover paired deltas, unavailable latency values, small-sample intervals, failed trials and missing trials. The default ablation command produced the requested 24-cell plan |
-| Quantitative reanalysis | Recomputed Table III and Section V-C arithmetic. Independently evaluated the older A/B archive on 1,287,265 rows with NumPy 2.2.6 under CPython 3.12. The archived LGR weights and data are hash-pinned. See [replica_visibility_recheck.json](replica_visibility_recheck.json) |
-| Historical Git artifact recovery | Read October opacity and density pilot summaries at `12d6b91`, including completed `fr1_desk` and `fr2_xyz` opacity runs. Retained file paths and blob IDs in `october_tum_archive.json`. The files are distinct from the December runs |
-| Submitted checkpoint | SHA-256 `0640cde469bb725c9d5f339f09800a2923cb0734da860266700a8b18fe7b5247`. Inspected stored weights and metadata without loading PyTorch. The checkpoint has ten features, two 64-wide hidden layers and 4,929 trainable scalar weights/biases. Stored Spearman 0.5403989974 and bottom-20 recall 0.3503495763 match the rounded report. The holdout membership is not independently encoded in the checkpoint |
-| Online smoke | Planned a two-arm `fr1_desk`, seed 0, 100-frame, 0.5 GiB run. The runner process exited before import completion with `ModuleNotFoundError: No module named 'torch'`. Both planned trial records were unavailable. No frames were processed and no CUDA result is present. See [smoke evidence](smoke_attempt.json) |
-| System constraints | Windows NVIDIA CLI reported RTX 5070, driver 616.56 and 12,227 MiB. The restricted session denied starting Ubuntu WSL with `Wsl/E_ACCESSDENIED`. The visible WSL virtualenv contains Linux builds. The visible datasets are Replica and the TUM directories were absent. Direct shell clone failed DNS, so the submission came from its GitHub ZIP |
-| Remaining runtime checks | Candidate installation, CUDA extension compilation, GPU test suite, TUM offline scoring against actual Taylor snapshots, active-pruning calibration and online ablation all remain pending |
+| `python scripts/check_reproduction.py` | **Passed.** The actual MonoGS YAML loader opened all 33 configs, including the restored TUM, Replica and stereo configurations. TUM defaults, extension source paths and the frozen checkpoint SHA-256 matched. This check uses PyYAML and does not import CUDA. |
+| `python scripts/check_reported_metrics.py` | **Passed.** The JSON output matches the checked-in deltas from rounded December Table III and Section V-C counts. |
+| `python scripts/summarize_archived_evidence.py` | **Passed.** Regenerated the evidence tables from committed summaries. The `--replica-results` mode also ran against the preserved local archives. Matched initialization and schedule hashes, optimizer-step counts and row limits within each scene/seed for all 42 fixed-pose runs. |
+| Six October TUM process traces | **Verified from Git history.** Read all 54,266 telemetry records at `12d6b91`. Completion signals and frontend peak bytes matched the final summaries where present. Recovered a backend peak greater than the frontend peak on `fr2_xyz`. The `fr3_office` traces end at frame index 799 and provide no completion or failure reason. |
+| `python scripts/recheck_replica_visibility.py <earlier-MonoGS-results-dir>` | **Passed with NumPy 2.2.6.** Reran inference on the earlier checkpoint and visibility archive. AP is 0.986722 for LGR and 0.984938 for recency over 1,287,265 rows. The input archive and checkpoint hashes matched. |
+| README online flags and Taylor training commands | **Source/launcher checks passed.** Compared the documented flags against the submitted parsers. The generated MonoGS launchers for upstream, linear and MLP and the generated Taylor collection worker compiled with a test subprocess stub. The actual CUDA environment, runner dry run and experiment launch were not exercised in this follow-up. |
+| Original student checkpoint | **Verified file and stored metadata.** SHA-256 is `0640cde469bb725c9d5f339f09800a2923cb0734da860266700a8b18fe7b5247`. Stored Spearman 0.5403989974 and bottom-20 recall 0.3503495763 match the rounded report. The original held-out inference and snapshot membership could not be independently replayed. |
+| `python scripts/revise_presentation.py <new-path.pptx>` | **Passed package checks.** The new 30-slide archive passed ZIP integrity and XML parsing. The question appears second, five detailed slides follow the references, and all graphics, charts, recording files and appendix slide contents match the original. A PowerPoint visual render and playback were unavailable in this session. |
+| Full installation, download and GPU runs | **Unverified.** The prior attempt exited before any SLAM frames because the available Python lacked PyTorch and this session could not start WSL. No further environment troubleshooting, CUDA run, retraining or sweep was started for the scoped supplement. [Earlier smoke record](smoke_attempt.json). |
 
-CPU and source commands run from the remediation checkout:
-
-```bash
-python -m unittest discover -s tests -p test_regrading_runner.py -v
-python -m py_compile run_experiments.py train_surrogate_weights.py train_ft_transformer.py regrading_offline.py
-python scripts/check_reported_metrics.py
-python scripts/regrading_online.py --scenes fr1_desk fr3_office --seeds 0 1 2 \
-  --budgets 0.5 --modes reference infrastructure custom mlp --output benchmark_results/paired_ablation
-```
-
-The older Replica recheck requires the two original local run artifacts identified in its source and NumPy. These were read from the earlier project checkout, then independently scored and summarized. A causal test of map size versus FPS requires same-camera phase timing. The original archival runs alone cannot settle it.
+The local branch begins at the verified shallow submission commit `60944554a341aa8bb71b81579d3c618e1328cba6`. The earlier engineering remediation at `8d1f8d7` is retained in history. The review tip restores all modified production runner, training and scoring files to their submitted byte content. The original PDF, PPTX and student checkpoint remain at their original paths.

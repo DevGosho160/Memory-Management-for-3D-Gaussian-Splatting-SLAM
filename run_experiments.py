@@ -200,8 +200,6 @@ def setup_experiment_config(
     min_opacity_age_frames: int = DEFAULT_CUSTOM_MIN_OPACITY_AGE_FRAMES,
     single_thread: bool = False,
     mlp_model_path: Optional[str] = None,
-    fixed_eval: bool = False,
-    cpu_transfer: bool = False,
 ) -> Dict[str, Any]:
     """Generates resolved configuration dictionary for an individual experiment."""
     seq_folder = TUM_SEQUENCES.get(dataset_key, dataset_key)
@@ -237,8 +235,6 @@ def setup_experiment_config(
         "generate_video": generate_video,
         "video_fps": video_fps,
         "seed": seed,
-        "fixed_eval": fixed_eval,
-        "cpu_transfer": cpu_transfer,
         "max_frames": max_frames,
         "python_exe": python_exe,
     }
@@ -263,8 +259,10 @@ def run_monogs_experiment(config_info: Dict[str, Any]) -> Dict[str, Any]:
     base_config_path = os.path.abspath(os.path.join(
         REPO_ROOT, "system", "MonoGS", "configs", "rgbd", "tum", f"{dataset_key}.yaml"
     ))
-    if not os.path.isfile(base_config_path):
-        raise FileNotFoundError(f"Missing MonoGS sequence config: {base_config_path}")
+    if not os.path.exists(base_config_path):
+        base_config_path = os.path.abspath(os.path.join(
+            REPO_ROOT, "system", "MonoGS", "configs", "rgbd", "tum", "fr1_desk.yaml"
+        ))
 
     repo_root_esc = REPO_ROOT.replace("\\", "/")
     base_config_path_esc = base_config_path.replace("\\", "/")
@@ -279,9 +277,7 @@ import yaml
 import json
 import time
 import glob
-import random
 import traceback
-import open3d as o3d
 import torch
 import torch.multiprocessing as mp
 import numpy as np
@@ -319,16 +315,6 @@ if __name__ == "__main__":
     wandb.init(mode="disabled")
 
     config = load_config(config_path)
-    seed = {int(config_info["seed"])}
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    o3d.utility.random.seed(seed)
-    config.setdefault("Experiment", {{}}).update(
-        seed=seed, cpu_transfer={bool(config_info.get("cpu_transfer", False))}
-    )
-    if {bool(config_info.get("fixed_eval", False))}:
-        config["Evaluation"] = {{"pose_ids": "all", "rendering_stride": 5}}
     config["Results"]["save_results"] = True
     config["Results"]["save_dir"] = output_dir
     config["Results"]["use_gui"] = False
@@ -353,7 +339,7 @@ if __name__ == "__main__":
     densify_min_opacity = {config_info.get("densify_min_opacity", DEFAULT_CUSTOM_DENSIFY_MIN_OPACITY)}
     min_opacity_age_frames = {config_info.get("min_opacity_age_frames", DEFAULT_CUSTOM_MIN_OPACITY_AGE_FRAMES)}
     weights = {json.dumps(config_info["heuristic_weights"])}
-    mlp_model_path = {config_info.get("mlp_model_path")!r}
+    mlp_model_path = {json.dumps(config_info.get("mlp_model_path"))}
 
     if vram_limit is not None:
         try:
@@ -390,16 +376,12 @@ if __name__ == "__main__":
         config["map_limit_mb"] = map_limit_mb
         label = "Distilled 2-Layer MLP Pruning" if memory_mode == "mlp" else "Multi-Heuristic Linear Pruning"
         print(f"[Runner] Running with Bitwise Controller + {{label}} (vram={{vram_limit}} GB, map_limit={{map_limit_mb}} MB, low_wm={{map_low_watermark_fraction}}, densify_floor={{densify_min_opacity}}, pre_model_op={{min_opacity_threshold}})")
-    else:
-        config["MemoryManagement"] = {{"mode": memory_mode, "disabled": False, "vram_limit_gb": vram_limit}}
-        if memory_mode == "upstream" and vram_limit is not None:
+    else: # upstream
+        config["MemoryManagement"] = {{"mode": "upstream", "disabled": False}}
+        if vram_limit is not None:
             config.setdefault("Retention", {{}})["memory_limit_gb"] = vram_limit
-        if memory_mode == "infrastructure":
-            config["optimize_memory_transport"] = True
-        print(f"[Runner] Running fork comparator {{memory_mode}} (limit={{vram_limit}} GiB)")
+        print(f"[Runner] Running with Upstream MonoGS Memory Management (limit={{vram_limit}} GB)")
 
-    with open(os.path.join(output_dir, "resolved_config.yml"), "w", encoding="utf-8") as stream:
-        yaml.safe_dump(config, stream)
     metrics = MetricsTracker(output_dir)
     start_time = time.time()
     status = "completed"
@@ -410,8 +392,7 @@ if __name__ == "__main__":
         slam.run()
 
         # Collect ATE RMSE from stats_final.json
-        ate_file = "stats_fixed_final.json" if {bool(config_info.get("fixed_eval", False))} else "stats_final.json"
-        stats_final_file = os.path.join(output_dir, "plot", ate_file)
+        stats_final_file = os.path.join(output_dir, "plot", "stats_final.json")
         if os.path.exists(stats_final_file):
             try:
                 with open(stats_final_file, "r") as f:
@@ -658,8 +639,7 @@ if __name__ == "__main__":
                 result_data["status"] = f"Failed: {err[:50]}"
 
     # Fallback directly to files written on disk
-    ate_file = "stats_fixed_final.json" if config_info.get("fixed_eval") else "stats_final.json"
-    stats_final_path = os.path.join(output_dir, "plot", ate_file)
+    stats_final_path = os.path.join(output_dir, "plot", "stats_final.json")
     if os.path.exists(stats_final_path):
         try:
             with open(stats_final_path, "r") as f:
@@ -755,7 +735,7 @@ if __name__ == "__main__":
             result_data["status"] = "OOM_Crash"
         elif result_data["status"] in ["Unknown", "Success"]:
             result_data["status"] = f"Failed (exit {proc.returncode})"
-    elif os.path.exists(oom_flag_path):
+    elif os.path.exists(oom_flag_path) and result_data["status"] != "Success":
         result_data["status"] = "OOM_Crash"
 
     return result_data
@@ -1190,9 +1170,7 @@ def generate_comparison_artifacts(run_output_root: str, results_list: List[Dict[
         constrained_styles = [
             ("custom", "Custom Pruning", "#1f77b4", "o-"),
             ("mlp", "Distilled MLP Pruning", "#2ca02c", "^-"),
-            ("upstream", "Historical fork baseline", "#ff7f0e", "s-"),
-            ("reference", "Fork reference", "#6c757d", "s-"),
-            ("infrastructure", "Transport optimizations", "#9467bd", "d-"),
+            ("upstream", "Upstream Pruning", "#ff7f0e", "s-"),
         ]
 
         # Group data for plotting
@@ -1352,7 +1330,7 @@ def main():
     parser.add_argument("--dataset", type=str, default=None,
                         help="TUM sequence(s): 'fr1_desk', 'fr2_xyz', 'fr3_office', 'all', or comma-separated. Default uses script CONFIG.")
     parser.add_argument("--pruning-modes", "--memory-management", dest="pruning_modes", type=str, default=None,
-                        help="Pruning modes: none, custom, mlp, upstream, reference, infrastructure, or all (legacy modes).")
+                        help="Pruning modes: 'none', 'custom', 'mlp', 'upstream', 'all', or comma-separated. Default uses script CONFIG.")
     parser.add_argument("--mlp-model-path", type=str, default=None,
                         help=f"Path to distilled 2-layer MLP model file for 'mlp' mode (defaults to '{DEFAULT_MLP_MODEL_PATH}').")
     parser.add_argument("--vram-limits-gb", "--vram-limit-gb", dest="vram_limits_gb", type=str, default=None,
@@ -1391,10 +1369,6 @@ def main():
                         help="Optional limit on number of dataset frames (defaults to all frames).")
     parser.add_argument("--python-exe", type=str, default=None,
                         help="Explicit path to Python interpreter with CUDA extensions.")
-    parser.add_argument("--fixed-eval", action="store_true",
-                        help="Evaluate a shared all-frame trajectory and every fifth view, including keyframes.")
-    parser.add_argument("--cpu-transfer", action="store_true",
-                        help="Serialize MonoGS queue payloads through CPU when CUDA IPC is unavailable.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Print the planned experiment matrix without executing.")
 
@@ -1465,17 +1439,6 @@ def main():
         mlp_model_path if os.path.isabs(mlp_model_path) else os.path.join(REPO_ROOT, mlp_model_path)
     )
 
-    if not datasets or any(dataset not in TUM_SEQUENCES for dataset in datasets):
-        parser.error("Use a known TUM sequence: " + ", ".join(TUM_SEQUENCES))
-    if not pruning_modes or any(mode not in ("none", "custom", "mlp", "upstream", "reference", "infrastructure") for mode in pruning_modes):
-        parser.error("Unknown pruning mode")
-    if any(system != "MonoGS" for system in systems) and any(
-        mode in ("reference", "infrastructure") for mode in pruning_modes
-    ):
-        parser.error("reference and infrastructure are MonoGS-only modes")
-    if args.fixed_eval and not eval_rendering:
-        parser.error("--fixed-eval requires rendering evaluation to be enabled")
-
     # Build execution matrix
     plan: List[Tuple[str, str, str, Optional[float]]] = []
     for sys_name in systems:
@@ -1536,7 +1499,7 @@ def main():
     print("=" * 78 + "\n")
 
     if args.dry_run:
-        print("[Dry Run] Plan generated. Runtime dependencies and dataset contents were not exercised.")
+        print("[Dry Run] All configurations validated successfully. Exiting without execution.")
         return
 
     csv_path = os.path.join(run_output_root, "benchmark_results.csv")
@@ -1567,14 +1530,6 @@ def main():
             print(f"[*] Loaded {len(results_map)} existing benchmark results from: {csv_path}")
         except Exception as e:
             print(f"[!] Warning: Could not parse existing CSV ({e}), starting fresh.")
-
-    if "MonoGS" in systems:
-        for dataset in datasets:
-            data = os.path.join(REPO_ROOT, "datasets", "tum", TUM_SEQUENCES[dataset])
-            if any(not os.path.isfile(os.path.join(data, name)) for name in ("rgb.txt", "depth.txt", "groundtruth.txt")):
-                parser.error(f"Missing TUM RGB-D manifests under {data}")
-    if "mlp" in pruning_modes and not os.path.isfile(resolved_mlp_path):
-        parser.error(f"Missing distilled MLP checkpoint: {resolved_mlp_path}")
 
     for idx, (sys_name, ds_key, mode, limit) in enumerate(plan, 1):
         limit_folder_str = f"{limit}GB" if limit is not None else "unconstrained"
@@ -1616,8 +1571,6 @@ def main():
             min_opacity_age_frames=DEFAULT_CUSTOM_MIN_OPACITY_AGE_FRAMES,
             single_thread=single_thread,
             mlp_model_path=resolved_mlp_path,
-            fixed_eval=args.fixed_eval,
-            cpu_transfer=args.cpu_transfer,
         )
 
         if sys_name == "MonoGS":
