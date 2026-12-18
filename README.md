@@ -4,7 +4,7 @@ CSCE 585 Machine Learning Systems · Devon Goshorn and Phillip Minghao Li
 
 Can a learned retention score improve rendering, tracking, or throughput over a fitted linear score when both use the same memory controller? The project adds a map-footprint controller, shared opacity pruning and camera/process memory changes to MonoGS. The distilled MLP ranked the offline Taylor proxy better than Ridge. Its online results were mixed across the two budgets where ranking occurred.
 
-Start with [REGRADING_SUMMARY.md](REGRADING_SUMMARY.md) for conclusions and provenance, [RECOVERED_EVIDENCE.md](docs/regrading/RECOVERED_EVIDENCE.md) for original and earlier run records, and [VALIDATION.md](docs/regrading/VALIDATION.md) for exactly which commands passed. The original report, deck and checkpoint are under [submission commit 6094455](https://github.com/DevGosho160/Memory-Management-for-3D-Gaussian-Splatting-SLAM/tree/60944554a341aa8bb71b81579d3c618e1328cba6). This review checkout uses the submitted scoring and SLAM code.
+See [RECOVERED_EVIDENCE.md](docs/regrading/RECOVERED_EVIDENCE.md) for original and earlier run records and [VALIDATION.md](docs/regrading/VALIDATION.md) for which commands passed. The original report, deck and checkpoint are under [submission commit 6094455](https://github.com/DevGosho160/Memory-Management-for-3D-Gaussian-Splatting-SLAM/tree/60944554a341aa8bb71b81579d3c618e1328cba6). This review checkout uses the submitted scoring and SLAM code.
 
 ## Implementation
 
